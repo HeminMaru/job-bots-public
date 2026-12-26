@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     source TEXT NOT NULL,
     origin TEXT NOT NULL,                 -- the job list that it was last seen on
     detail_url TEXT NOT NULL,
-    description TEXT,                     -- NULL until it has been read; empty if its site refuses bots
+    description TEXT,                     -- NULL until it has been read; empty once worked out (reading), or if its site refuses bots
     first_seen DOUBLE PRECISION NOT NULL,
     last_seen DOUBLE PRECISION NOT NULL,  -- when it was last known to be open or, if closed, found closed
     link_day TEXT,                        -- when its link was last opened to check that
@@ -118,6 +118,7 @@ END $$;
 """
 _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
 _LOCK = 7_205_914  # held by whoever changes what every run shares (the schema, companies, the run summary)
+UNREAD = 20_000  # descriptions asked for in one run, newest first; the rest wait for later runs
 _BOT_LOCKS = 7_205_916  # with a bot's number: held while that bot works, so that one bot never runs twice at once
 
 
@@ -138,8 +139,11 @@ def _clean(text: str) -> str:
 class Store:
     """Used from one thread only. Each method is one transaction."""
 
-    def __init__(self, url: str, today: date, scope: Scope | None = None) -> None:
+    def __init__(self, url: str, today: date, scope: Scope | None = None, version: str = "") -> None:
+        """`version`: of the rules that work out what a description says (reading.VERSION). A job worked out by older
+        rules is read again, after the jobs not read at all, since its text is not kept."""
         self.scope = scope or Scope()
+        self.version = version
         self.oldest = (today - timedelta(days=self.scope.skip_days)).isoformat() if self.scope.skip_days else ""
         self.today = today
         # No single statement may hang a run: a lock waited on for 2 minutes, or a query over 15, is an error instead.
@@ -384,10 +388,11 @@ class Store:
                 day, moment = posted_moment(j.posted, self.today)
                 fits = self.scope.wants(title)
                 link, apply = _clean(j.job_url), _clean(j.apply_url)
-                # Descriptions are kept only for titles in the field; the others would make the database many times larger.
+                # Every job's description is worked out (digest), then only what it says is kept: the text of all would
+                # make the database many times larger.
                 copy.write_row((
                     link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
-                    _clean(j.detail_url), _clean(plain(j.text)) if j.text and fits else None, j.seen or now,
+                    _clean(j.detail_url), _clean(plain(j.text)) if j.text else None, j.seen or now,
                     j.direct and j.seen is None, bool(day) and day[:10] < self.oldest))
         self.db.execute("ANALYZE incoming")
         # An employer's own date shows that a list had it wrong.
@@ -409,7 +414,8 @@ class Store:
                     posted = CASE WHEN jobs.posted = '' OR (jobs.posted_at IS NULL AND excluded.posted_at IS NOT NULL)
                              THEN excluded.posted ELSE jobs.posted END,
                     posted_at = coalesce(jobs.posted_at, excluded.posted_at),
-                    description = coalesce(nullif(jobs.description, ''), excluded.description, jobs.description),
+                    description = CASE WHEN jobs.reading_version = %(version)s THEN jobs.description  -- worked out already
+                                       ELSE coalesce(nullif(jobs.description, ''), excluded.description, jobs.description) END,
                     apply_url = excluded.apply_url, origin = excluded.origin, detail_url = excluded.detail_url,
                     closed = CASE WHEN excluded.last_seen > jobs.last_seen THEN NULL ELSE jobs.closed END,
                     last_seen = greatest(jobs.last_seen, excluded.last_seen)
@@ -417,10 +423,10 @@ class Store:
                    OR (jobs.title, jobs.fits, jobs.origin, jobs.apply_url, jobs.detail_url)
                       IS DISTINCT FROM (excluded.title, excluded.fits, excluded.origin, excluded.apply_url, excluded.detail_url)
                    OR (jobs.posted_at IS NULL AND excluded.posted_at IS NOT NULL) OR (jobs.posted = '' AND excluded.posted != '')
-                   OR (coalesce(jobs.description, '') = '' AND excluded.description IS NOT NULL)
+                   OR (coalesce(jobs.description, '') = '' AND jobs.reading_version IS DISTINCT FROM %(version)s AND excluded.description IS NOT NULL)
                 RETURNING xmax = 0 AS new)
                SELECT count(*) FILTER (WHERE new) AS n FROM saved""",
-            {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN},
+            {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN, "version": self.version},
         ).fetchone()["n"]
         if close:
             self.db.execute(
@@ -429,16 +435,20 @@ class Store:
         self.db.execute("DROP TABLE incoming")
         return new
 
-    def _jobs(self, where: str, *values: object) -> list[Job]:
+    def _jobs(self, where: str, *values: object, every: bool = False) -> list[Job]:
+        """Open jobs in the field (every open job with `every`) that meet `where`."""
         rows = self.db.execute(
             f"""SELECT title, companies.name AS company, location, coalesce(apply_url, job_url) AS apply_url, job_url, source, posted, posted_at, detail_url, last_seen
-                FROM jobs JOIN companies ON companies.id = company_id WHERE fits AND closed IS NULL AND {where}""", values)
+                FROM jobs JOIN companies ON companies.id = company_id WHERE {"" if every else "fits AND "}closed IS NULL AND {where}""", values)
         return [Job(r["title"], r["company"], r["location"], r["apply_url"], r["job_url"], r["source"], r["posted"],
                     posted_at=r["posted_at"], detail_url=r["detail_url"], seen=r["last_seen"]) for r in rows]
 
-    def unread(self, origin: str = "") -> list[Job]:
-        """Jobs in the field whose description has not been read, on one list or on all."""
-        return self._jobs("description IS NULL AND origin = %s ORDER BY jobs.id", origin) if origin else self._jobs("description IS NULL ORDER BY jobs.id")
+    def unread(self, origin: str = "", most: int = UNREAD) -> list[Job]:
+        """Jobs whose description has not been read, on one list or on all: every job, since the portal filters
+        them. The newest first, and at most `most`, so that a run asks for no more than it can get through."""
+        due = "(description IS NULL OR (description = '' AND reading IS NOT NULL AND reading_version IS DISTINCT FROM %s))"
+        where = f"{due} AND origin = %s" if origin else f"{due} AND %s = ''"
+        return self._jobs(where + " ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s", self.version, origin, most, every=True)
 
     def described(self, job: Job) -> None:
         """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""
@@ -494,17 +504,18 @@ class Store:
         self.db.execute(f"UPDATE jobs SET description = '' WHERE {_AT}", (job.job_url,))
 
     def digest(self, read: Callable[[str, str, str], dict], version: str) -> int:
-        """Work out what each new description says, and all of them again when the rules have changed."""
+        """Work out what each new description says, then forget its text (description becomes ''): only what it says
+        is kept. Jobs worked out by older rules keep those until they close (21 days at most)."""
         done = 0
         while True:
             with self.db.transaction():  # rows another run is working out are left to it (SKIP LOCKED)
                 rows = self.db.execute(
-                    """SELECT id, title, location, description FROM jobs WHERE fits AND closed IS NULL AND description != ''
-                       AND reading_version IS DISTINCT FROM %s ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED""", (version,)).fetchall()
+                    """SELECT id, title, location, description FROM jobs WHERE closed IS NULL AND description != ''
+                       ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED""").fetchall()
                 if not rows:
                     return done
                 found = [(json.dumps(read(r["title"], r["location"], r["description"])), r["id"]) for r in rows]
-                self.db.execute("UPDATE jobs SET reading = x.reading::jsonb, reading_version = %s FROM unnest(%s::text[], %s::bigint[]) x(reading, id) WHERE jobs.id = x.id",
+                self.db.execute("UPDATE jobs SET reading = x.reading::jsonb, reading_version = %s, description = '' FROM unnest(%s::text[], %s::bigint[]) x(reading, id) WHERE jobs.id = x.id",
                                 (version, [f for f, _ in found], [i for _, i in found]))
             done += len(rows)
 

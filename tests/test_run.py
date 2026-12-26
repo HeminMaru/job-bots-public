@@ -22,13 +22,13 @@ def test_nothing_is_read_twice(site, clock):
     site.add("2", "Security Guard", 4)
     site.add("3", "Senior Security Engineer", 3, "5+ years of experience")
     assert site.run() == ["Security Analyst", "Senior Security Engineer"]  # seniority is for the portal to judge
-    assert (site.lists, sorted(site.opened)) == (1, ["1", "3"])
+    assert (site.lists, sorted(site.opened)) == (1, ["1", "2", "3"])  # every job's description, whatever its title
     assert len(site.run()) == 2
-    assert (site.lists, len(site.opened)) == (1, 2)
+    assert (site.lists, len(site.opened)) == (1, 3)
     clock.later(days=1)
     site.add("4", "Security Specialist", 0)
     assert len(site.run()) == 3
-    assert (site.lists, site.opened[2:]) == (2, ["4"])
+    assert (site.lists, site.opened[3:]) == (2, ["4"])
 
 
 def test_a_run_leaves_what_the_portal_needs(site):
@@ -46,7 +46,8 @@ def test_new_rules_read_the_saved_postings_again(site, monkeypatch):
     monkeypatch.setattr(cli, "VERSION", "next")
     monkeypatch.setattr(cli, "read", lambda *_: {"years": 9})
     site.run()
-    assert site.rows("SELECT reading FROM open_jobs") == [{"reading": {"years": 9}}] and site.opened == ["1"]
+    # The text is not kept, so the posting is opened again to work it out by the new rules.
+    assert site.rows("SELECT reading FROM open_jobs") == [{"reading": {"years": 9}}] and site.opened == ["1", "1"]
 
 
 def test_a_description_that_could_not_be_read_is_tried_again(site, monkeypatch):
@@ -365,3 +366,19 @@ def test_a_public_log_names_no_company_or_site(site, capsys):
     site.clock.later(days=1)
     assert cli.main(args) == 0  # without it, as on a private repository or a server
     assert "acme is busy" in capsys.readouterr().err
+
+
+def test_only_what_a_description_says_is_kept(site):
+    site.add("1", "Head Chef", 2, "Requirements:</p><p>3+ years in a busy kitchen")
+    site.run()
+    (row,) = site.rows("SELECT fits, description, reading FROM jobs")
+    assert (row["fits"], row["description"], row["reading"]["years"]) == (False, "", 3)  # read, though not in the field
+
+
+def test_a_long_posting_keeps_its_weightiest_lines():
+    from jobbots.reading import ASKS_CHARS, capped
+    lines = tuple((0.3, f"nice to have {n} " + "x" * 200) for n in range(10)) + ((1.0, "must know Python"),)
+    kept = capped(lines)
+    assert [1.0, "must know Python"] in kept and sum(len(line) for _, line in kept) <= ASKS_CHARS
+    order = [next(n for n, (_, line) in enumerate(lines) if line.startswith(k[1])) for k in kept]
+    assert order == sorted(order)  # in the posting's own order

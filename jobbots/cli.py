@@ -55,7 +55,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         # job's own cut-off (which would say nothing).
         faulthandler.dump_traceback_later(within + 300, exit=True)
     step("connecting to the database")
-    store = Store(url, date.today(), scope)
+    store = Store(url, date.today(), scope, VERSION)
     try:
         mine = store.claim(team, EVERY)
         if busy := team - mine:

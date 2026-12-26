@@ -37,6 +37,22 @@ _SEASONED = [re.compile(p, re.I) for p in (
 )]
 
 
+ASKS_CHARS = 1500  # of a posting's lines kept for the portal's skill matching; every job's facts must fit in the database
+LINE_CHARS = 300
+
+
+def capped(lines: tuple[tuple[float, str], ...], most: int = ASKS_CHARS) -> list[list]:
+    """The weightiest lines, in their own order, up to `most` characters in all: a long posting keeps what it needs
+    most (the lines under "Requirements" before those under "Nice to have")."""
+    keep, left = set(), most
+    for at, (weight, line) in sorted(enumerate(lines), key=lambda x: -x[1][0]):
+        line = line[:LINE_CHARS]
+        if len(line) <= left:
+            keep.add(at)
+            left -= len(line)
+    return [[weight, line[:LINE_CHARS]] for at, (weight, line) in enumerate(lines) if at in keep]
+
+
 def read(title: str, location: str, text: str) -> dict:
     """What the posting asks for and offers. The portal's matching relies on these names."""
     years, proof = experience(text)
@@ -53,7 +69,7 @@ def read(title: str, location: str, text: str) -> dict:
         "gig": bool(_GIG.search(text)),  # rating answers for AI companies
         "clearance": needs_clearance(text, title)[:300],  # the line that asks for a clearance or citizenship
         "guarding": is_guarding(title, text),
-        "asks": [[weight, line[:5000]] for weight, line in weighed(text)],
+        "asks": capped(weighed(text)),  # the lines the portal looks in for skills
         **asdict(read_facts(title, location, text)),
         **people(text),  # whom it reports to, and a person it names
     }
