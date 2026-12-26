@@ -1,0 +1,340 @@
+"""Whole runs of the bots against pretend sites."""
+
+import threading
+import time
+from datetime import date
+
+import pytest
+from conftest import visible
+
+from jobbots import boards, bots, cli, gather, pages, reading, search
+from jobbots.boards import Board
+from jobbots.bots import Crew, read_lead
+from jobbots.core import FetchError, Job
+from jobbots.gather import Run
+from jobbots.portals import Found, Lead
+from jobbots.scope import Scope
+from jobbots.store import Store
+
+
+def test_nothing_is_read_twice(site, clock):
+    site.add("1", "Security Analyst", 5)
+    site.add("2", "Security Guard", 4)
+    site.add("3", "Senior Security Engineer", 3, "5+ years of experience")
+    assert site.run() == ["Security Analyst", "Senior Security Engineer"]  # seniority is for the portal to judge
+    assert (site.lists, sorted(site.opened)) == (1, ["1", "3"])
+    assert len(site.run()) == 2
+    assert (site.lists, len(site.opened)) == (1, 2)
+    clock.later(days=1)
+    site.add("4", "Security Specialist", 0)
+    assert len(site.run()) == 3
+    assert (site.lists, site.opened[2:]) == (2, ["4"])
+
+
+def test_a_run_leaves_what_the_portal_needs(site):
+    site.add("1", "Security Analyst", 5, "Requirements:</p><p>2+ years of experience</p><p>NIST")
+    site.run()
+    (row,) = site.rows("SELECT title, company, reading FROM open_jobs")
+    assert (row["company"], row["reading"]["years"], row["reading"]["asks"]) == ("Acme", 2, [[1.0, "2+ years of experience"], [1.0, "NIST"]])
+    (run,) = site.rows("SELECT value FROM last_run")
+    assert run["value"]["places"] == {"Lever": [1, 1]} and run["value"]["ended"] >= run["value"]["began"]
+
+
+def test_new_rules_read_the_saved_postings_again(site, monkeypatch):
+    site.add("1", "Security Analyst", 5)
+    site.run()
+    monkeypatch.setattr(cli, "VERSION", "next")
+    monkeypatch.setattr(cli, "read", lambda *_: {"years": 9})
+    site.run()
+    assert site.rows("SELECT reading FROM open_jobs") == [{"reading": {"years": 9}}] and site.opened == ["1"]
+
+
+def test_a_description_that_could_not_be_read_is_tried_again(site, monkeypatch):
+    site.add("1", "Security Analyst", 5)
+    monkeypatch.setattr(gather, "describe", lambda job: (_ for _ in ()).throw(FetchError("busy", 503)))
+    site.run()
+    assert site.rows("SELECT description FROM jobs") == [{"description": None}]
+    monkeypatch.setattr(gather, "describe", site.describe)
+    site.run()
+    assert site.opened == ["1"] and site.lists == 1
+
+
+def test_every_job_is_saved_and_a_wider_field_finds_it(site):
+    site.add("1", "Head Chef", 2)
+    site.add("2", "Security Analyst", 22)
+    assert site.run() == [] and site.rows("SELECT title FROM jobs") == [{"title": "Head Chef"}]
+    (site.out / "s.toml").write_text('titles = ["chef"]\nskip_days = 21')
+    assert site.run() == ["Head Chef"] and site.opened == ["1"]
+
+
+def test_closed_and_busy(site, clock):
+    site.add("1", "Security Analyst", 2)
+    site.add("2", "Security Engineer", 2)
+    site.run()
+    clock.later(days=1)
+    site.down = True
+    assert len(site.run()) == 2  # a busy site closes nothing
+    del site.jobs["2"]
+    assert site.rows("SELECT value FROM last_run")[0]["value"]["problems"]
+    site.down = False
+    assert site.run() == ["Security Analyst"] and len(site.rows("SELECT 1 FROM jobs")) == 2
+
+
+def test_two_runs_never_work_at_once(site, url, capsys):
+    other = Store(url, date.today())
+    assert other.alone()
+    site.add("1", "Security Analyst", 2)
+    assert cli.run(url, Scope(titles=["security"]), [], set()) == 2
+    other.close()
+    assert cli.run(url, Scope(titles=["security"]), [], set()) == 0
+
+
+def test_the_address_of_the_database_is_never_shown(monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://bots:hidden-word@127.0.0.1:1/x")
+    assert cli.main([]) == 1
+    assert "hidden-word" not in "".join(capsys.readouterr())
+
+
+def test_time_between_runs():
+    assert [cli.seconds(x) for x in ("30m", "2h", "1d")] == [1800, 7200, 86_400]
+
+
+def test_a_reading_has_every_name_the_portal_uses():
+    found = reading.read("Security Analyst", "Austin, TX", "Entry-level position.\nRequirements:\nNIST\nMust be a U.S. citizen\nCurrently enrolled in a degree program\nPaid per accepted task")
+    assert found["beginner"] and found["students"] and found["gig"] and found["clearance"] and not found["graduates"]
+    assert set(found) == {"years", "years_text", "years_firm", "years_wished", "beginner", "seasoned", "students", "graduates", "gig", "clearance", "guarding",
+                          "asks", "pay_min", "pay_max", "setting", "kind", "sponsors", "degree", "shifts", "travel", "reports_to", "contact", "contact_is"}
+
+
+# The crew.
+
+
+def test_urgent_work_goes_first_and_a_failure_stops_nothing(monkeypatch):
+    monkeypatch.setitem(bots.AT_ONCE, "a", 1)
+    crew, gate, order = Crew(), threading.Event(), []
+    crew.add("a", order.append, lambda: gate.wait(5) and "first")
+    crew.add("a", order.append, lambda: "boards")
+    crew.add("a", order.append, lambda: 1 / 0)
+    crew.add("a", lambda x: crew.add("b", order.append, lambda: x + " led on"), lambda: "posting", urgent=True)
+    gate.set()
+    crew.run(lambda: None, 60)
+    crew.stop()
+    assert sorted(order) == ["boards", "first", "posting led on"] and "ZeroDivisionError" in crew.notes[0]
+    assert order.index("first") < order.index("boards")
+
+
+def test_the_page_is_updated_while_the_crew_works():
+    crew, shown = Crew(), []
+    crew.add("a", lambda _: None, time.sleep, 0.3)
+    crew.run(lambda: shown.append(1), 0.1)
+    crew.stop()
+    assert len(shown) >= 2
+
+
+def test_work_not_begun_by_the_deadline_is_left_for_the_next_run():
+    crew, done = Crew(), []
+    for i in range(6):
+        crew.add("a", done.append, time.sleep, 0.05)
+    crew.deadline = time.monotonic() + 0.08
+    crew.run(lambda: None, 1)
+    crew.stop()
+    assert 1 <= len(done) < 6 and len(done) + crew.dropped == 6
+
+
+def test_a_board_that_is_gone_is_an_answer_and_one_that_fails_is_not(monkeypatch):
+    def read(board, tag):
+        if board.slug == "gone":
+            raise FetchError("no", 404)
+        if board.slug == "busy":
+            raise FetchError("later", 429)
+        return [Job("Security Analyst", "fine", "", "u", "u", "lever")], "v2"
+
+    monkeypatch.setattr(bots, "read_if_changed", read)
+    gone, busy, fine = (read_lead(Lead(Board("lever", name), "Acme Inc"), []) for name in ("gone", "busy", "fine"))
+    assert (gone.complete, gone.full, gone.jobs) == (True, True, [])
+    assert (busy.complete, busy.note) == (False, "later")
+    assert (fine.jobs[0].company, fine.tag) == ("Acme Inc", "v2")
+
+
+def test_a_careers_page_without_dates_is_dated_by_its_postings(url, monkeypatch, clock):
+    def read(job):
+        job.posted = clock.ago(int(job.title[-1]))
+        return "NIST"
+
+    page = "https://careers.ey.example/search/"
+    found = [Job(f"Security Analyst {n}", "ey", "", f"https://careers.ey.example/{n}", f"https://careers.ey.example/{n}", "careers page") for n in (1, 2)]
+    found.append(Job("Security Analyst 3", "ey", "", "https://x.applytojob.com/3", "https://x.applytojob.com/3", "jazzhr"))  # these never tell
+    asked = []
+    monkeypatch.setattr(gather, "sap_jobs", lambda *a: asked.append(a) or found)
+    monkeypatch.setattr(gather, "read_posting", read)
+    scope = Scope(titles=["security"], locations=["United States"], portal_searches=["cyber"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    for _ in range(2):
+        run = Run(scope, [page], store, {"companies"}, "")
+        run.start()
+        run.crew.run(lambda: None, 60)
+        run.finish()
+    assert [a[:3] for a in asked] == [(page, ["cyber"], "United States")]  # once a day is enough
+    assert {(j.title[-1], j.posted, j.description) for j in visible(store)} == {("1", clock.ago(1), "NIST"), ("2", clock.ago(2), "NIST"), ("3", "", None)}
+
+
+# Runs with Google.
+
+
+@pytest.fixture
+def google(monkeypatch, url, clock):
+    """A pretend SerpApi, and a run that has only the Google bot."""
+    made = []
+
+    def serpapi(key, path="search.json", **params):
+        if path == "account.json":
+            return {"total_searches_left": google.left}
+        made.append(params["q"])
+        link = "https://www.linkedin.com/jobs/view/1"
+        return {"jobs_results": [{"title": "Security Analyst", "company_name": "Acme", "location": "Austin, TX", "description": "NIST",
+                                  "detected_extensions": {"posted_at": "2 days ago"}, "apply_options": [{"link": link}]}]}
+
+    def start(**settings):
+        scope = Scope(titles=["security"], locations=["United States"], skip_days=21, google_titles=["a", "b", "c"], **settings)
+        store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+        run = Run(scope, [], store, {"google"}, "key")
+        run.start()
+        run.crew.run(lambda: None, 60)
+        run.finish()
+        return run, store
+
+    google = type("Google", (), {"left": 250, "made": made, "start": staticmethod(start)})
+    monkeypatch.setattr(search, "_serpapi", serpapi)
+    monkeypatch.setattr(gather, "read_if_changed", lambda board, tag: ([], ""))
+    return google
+
+
+def test_google_searches_take_turns_and_stop_at_the_days_limit(google, clock):
+    google.start(google_per_day=2, google_when="in the last 3 days")
+    assert google.made == ["a United States in the last 3 days", "b United States in the last 3 days"]
+    _, store = google.start(google_per_day=2)
+    assert len(google.made) == 2  # starting again the same day uses none
+    assert [tuple(r.values()) for r in store.db.execute("SELECT title, found FROM searches ORDER BY id")] == [("a", 1), ("b", 0)]
+    clock.later(days=1)
+    google.start(google_per_day=2)
+    assert [q[0] for q in google.made] == ["a", "b", "c", "a"]
+
+
+def test_google_stops_when_the_account_is_empty(google):
+    google.left = 1
+    google.start(google_per_day=7)
+    assert len(google.made) == 1
+
+
+def test_a_failed_search_is_counted_and_not_repeated(google, monkeypatch):
+    def broken(url, *_, **__):
+        if "account" in url:
+            return {"total_searches_left": 250}
+        raise FetchError("down", 503)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(search, "fetch_json", broken)
+    _, store = google.start(google_per_day=1)
+    assert store.searches_since(0) == 1
+
+
+def test_a_linkedin_posting_leads_to_the_companys_own_board(google, monkeypatch):
+    read = []
+
+    def board(board, tag):
+        read.append(board)
+        if board != Board("lever", "acme"):
+            raise FetchError("none", 404)
+        return [Job("Security Analyst", "acme", "Austin, TX", "https://a.co/1", "https://a.co/1", "lever", "2 days ago", text="NIST")], ""
+
+    monkeypatch.setattr(gather, "read_if_changed", board)
+    monkeypatch.setattr(bots, "read_if_changed", board)
+    _, store = google.start(google_per_day=1)
+    assert {j.source for j in visible(store)} == {"linkedin (via google)", "lever"}
+
+
+# Checks of single links.
+
+
+def test_links_that_no_list_has_shown_lately_are_checked_daily(url, monkeypatch, clock):
+    answers = {"https://a.co/1": True, "https://a.co/2": False, "https://a.co/3": None}
+    asked = []
+    monkeypatch.setattr(gather, "is_open", lambda url: asked.append(url) or answers[url])
+    scope = Scope(titles=["security"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    store.save("google", Found([Job(f"Security {n}", "Acme", "", u, u, "google jobs", clock.ago(1), text="x") for n, u in enumerate(answers)]))
+
+    def check():
+        run = Run(scope, [], store, set(), "")
+        run.check()
+        run.crew.run(lambda: None, 60)
+        run.finish()
+        return [j.title for j in visible(store)]
+
+    assert check() == ["Security 0", "Security 2"]
+    assert check() == ["Security 0", "Security 2"] and len(asked) == 3
+    store.db.execute("UPDATE jobs SET last_seen = 1, link_day = NULL")
+    assert check() == ["Security 0"]  # days later, only the one that can be confirmed is still shown
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    ({"content": {"sections": {"jobDescription": {"title": "Job", "text": "NIST"}}}}, True),
+    ({"jobAd": {"sections": {"jobDescription": {"title": "Job", "text": "NIST"}}}}, True),  # the address an earlier version saved
+    ({"surprise": 1}, None), ([], None), (FetchError("gone", 404), False), (FetchError("busy", 503), None),
+])
+def test_still_open_takes_only_a_clear_answer_for_closed(monkeypatch, answer, expected):
+    def fetch_json(url):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(boards, "fetch_json", fetch_json)
+    assert gather.still_open(Job("A", "Acme", "", "u", "u", "smartrecruiters", detail_url="https://sr.example/1")) is expected
+
+
+@pytest.mark.parametrize(("page", "answer"), [
+    ("<p>Join us</p>", True),
+    ("<p>This job is no longer available.</p>", False),
+    ('<script type="application/ld+json">{"@type": "JobPosting", "title": "A", "validThrough": "2020-01-01"}</script>', False),
+])
+def test_is_open(monkeypatch, page, answer):
+    monkeypatch.setattr(pages, "allowed", lambda url: True)
+    monkeypatch.setattr(pages, "fetch", lambda url, **_: page)
+    assert pages.is_open("https://acme.example/1") is answer
+    assert pages.is_open("https://www.linkedin.com/jobs/view/1") is None
+
+
+def test_a_read_that_never_ends_cannot_hold_the_run(monkeypatch):
+    """Past the time limit (and a short grace), reads still going are left for the next run: the run ends on time."""
+    import threading
+    monkeypatch.setattr(bots, "GRACE", 0.3)
+    crew = bots.Crew()
+    stuck = threading.Event()
+    got = []
+    crew.add("slow-site", got.append, lambda: stuck.wait(30) and "late")  # never answers in time
+    crew.add("fast-site", got.append, lambda: "quick")
+    crew.deadline = time.monotonic() + 0.2
+    began = time.monotonic()
+    crew.run(lambda: None, 60)
+    stuck.set()
+    assert time.monotonic() - began < 3
+    assert got == ["quick"]
+    assert crew.dropped == 1
+    assert any("left for the next run" in n for n in crew.notes)
+
+
+def test_a_public_log_names_no_company_or_site(site, capsys):
+    """A public repository's logs can be read by anyone: with --public-log the notes are only counted there, and
+    kept in the database as before."""
+    site.add(1, "Security Analyst", 1)
+    site.down = True  # gives a note that names the company's board
+    args = ["--bot", "companies", "-c", str(site.out / "c.txt"), "--scope", str(site.out / "s.toml")]
+    assert cli.main([*args, "--public-log"]) == 0
+    said = capsys.readouterr()
+    assert "acme" not in (said.out + said.err).lower()
+    assert "notes, kept in the database" in said.err
+    kept = site.rows("SELECT value FROM notes WHERE name = 'last_run'")[0]["value"]
+    assert any("acme" in note for note in kept["problems"])
+    site.clock.later(days=1)
+    assert cli.main(args) == 0  # without it, as on a private repository or a server
+    assert "acme is busy" in capsys.readouterr().err

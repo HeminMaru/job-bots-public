@@ -1,0 +1,342 @@
+"""One run of the bots: work out which job lists are due, read them all at once, and save what each one gives."""
+
+from __future__ import annotations
+
+import random
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import date, timedelta
+from functools import partial
+from urllib.parse import urlsplit
+
+from . import search
+from .boards import Board, describe, find_boards, guess_boards, read_if_changed, rest_workday, workday_blocked
+from .bots import PLACES, Crew, read_lead
+from .core import FetchError, Job, name_key
+from .links import GUID, employer_link, on_own_board, same_title
+from .pages import is_open, read_page, read_posting, sap_jobs
+from .portals import (
+    DAY,
+    LISTS,
+    PORTALS,
+    Ask,
+    Found,
+    Lead,
+    nlx_open,
+    oldest_moment,
+    portal_searches,
+    read_portal,
+)
+from .scope import Scope
+from .screen import plain
+from .store import DAILY, HOUR, Store
+
+GOOGLE = "google:"
+_OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of posting
+_WORKDAY_SECONDS = 10 * 60  # spent on newly found Workday sites in each session
+_WORKDAY_EVERY = 5 * HOUR  # between such sessions
+_WORKDAY_REST = 6 * HOUR  # how long to leave Workday alone after it has refused us
+_READ_ALL = ("greenhouse", "lever", "ashby", "oracle")  # every known board on these is read in turn
+_MOST = {"greenhouse": 700}  # boards read in one run where the site limits its readers
+_CHECKS = 600  # links opened in one run; the longest unchecked come first
+_FOLLOWS = 800  # job-board links followed to the employer in one run; the newest jobs first
+_FOLLOWED = ("nlx",)  # job boards whose links lead on to the employer's own page; see links.py
+_HIDDEN = ("himalayas", "jobicy")  # job boards that hide the employer's link; their jobs are looked for on the employer's board
+_MAYBE_CLOSED = ("google jobs", "newgrad", "careers page")  # lists that keep closed jobs
+
+
+def origins(line: str) -> list[str]:
+    """What the database calls the job lists that one line of the companies file names."""
+    return [Lead(b).origin for b in find_boards(line)] or [line]
+
+
+def read_site(line: str, searches: list[str], place: str, since: float) -> Found:
+    """Jobs for a company name, or on a careers page that uses no hiring system in its address."""
+    if "://" not in line and "." not in line:
+        leads = boards_of(line)
+        return Found([], leads=leads, note="" if leads else f"{line}: no open jobs found under that name, try its careers page URL")
+    url = line if "://" in line else f"https://{line}"
+    try:
+        if urlsplit(url).path.rstrip("/").endswith("/search") and (found := sap_jobs(url, searches, place, since)) is not None:
+            return Found(found)
+        boards, jobs = read_page(url)
+    except FetchError as error:
+        return Found([], complete=False, note=str(error))
+    nothing = "" if boards or jobs else f"{urlsplit(url).netloc}: no jobs found in the page (it may need a browser to load)"
+    return Found(jobs, leads=[Lead(b, interest=1) for b in boards], note=nothing)
+
+
+def boards_of(name: str) -> list[Lead]:
+    """The job boards with open jobs that a company of this name has."""
+    found = []
+    for board in guess_boards(name):
+        try:
+            if read_if_changed(board, "")[0]:
+                found.append(Lead(board, name, interest=1))
+        except FetchError:
+            continue
+    return found
+
+
+def read_description(job: Job) -> FetchError | None:
+    """Fill in the job's description, or say what went wrong."""
+    try:
+        job.text = plain(describe(job) if job.detail_url else read_posting(job))
+    except FetchError as error:
+        return error
+    return None
+
+
+def still_open(job: Job) -> bool | None:
+    """Whether a posting is still up; None if its site does not tell."""
+    if not job.detail_url:
+        return is_open(job.apply_url)
+    try:
+        return True if describe(replace(job)) else None
+    except FetchError as error:
+        return False if error.status in (404, 410) else None
+
+
+class Run:
+    """What is wanted, who is working on it, and what is still to be done."""
+
+    def __init__(self, scope: Scope, lines: list[str], store: Store, team: set[str], key: str) -> None:
+        self.scope, self.lines, self.store, self.team, self.key = scope, lines, store, team, key
+        self.crew = Crew()
+        self.oldest = oldest_moment(scope.skip_days)
+        self.direct = store.boards_read()
+        self._lists = 0  # still being read
+        self._opened: set[str] = set()
+        self._noted: set[str] = set()
+        self._listed: list[Lead] = []  # boards named in the companies file
+        self._sites: list[tuple[Lead, list[str]]] = []  # Workday sites, each with what to search for
+        self._deadline = 0.0
+        # Kept in the database, since a hosted run may start on a fresh disk.
+        self._refused = float(store.note("workday_refused", 0))
+        if time.time() - self._refused < _WORKDAY_REST:
+            rest_workday()
+
+    def start(self) -> None:
+        """Set the team to work on whatever is due. Results may add more work."""
+        self._read_new()  # what an earlier run could not read
+        self._companies()
+        if "google" in self.team and self.key and self.store.searches_since(0) < self.scope.google_per_day:
+            self.crew.add("google", self._google, search.searches_left, self.key)
+        for name in PORTALS:
+            if name in self.team:
+                for part in PORTALS[name].parts(self.scope):
+                    self._portal(name, part)
+        if not self._lists:
+            self._boards()
+
+    def finish(self) -> None:
+        self.crew.stop()
+        if workday_blocked() and time.time() - self._refused >= _WORKDAY_REST:
+            self.store.keep_note("workday_refused", time.time())
+
+    def _due(self, origin: str, seconds: float = DAILY) -> bool:
+        return time.time() - self.store.last_read(origin).at > seconds
+
+    def _note(self, name: str, problem: str) -> None:
+        """Report a site's first problem; the others are mostly the same."""
+        if problem and name not in self._noted:
+            self._noted.add(name)
+            self.crew.notes.append(f"{PLACES.get(name, name)}: {problem}")
+
+    # Portals.
+
+    def _portal(self, name: str, part: str) -> None:
+        portal, origin, now = PORTALS[name], f"bot {name} {part}".strip(), time.time()
+        last = self.store.last_read(origin)
+        if now - last.at < portal.hours * HOUR:
+            return
+        back = now - last.back_at > portal.full_days * DAY
+        since = self.oldest if back else max(self.oldest, last.at - _OVERLAP)
+        self._lists += name in LISTS
+        self.crew.add(name, partial(self._portal_read, name, origin, back), read_portal, name, part,
+                      Ask(self.scope, since, last.tag, self.direct))
+
+    def _portal_read(self, name: str, origin: str, back: bool, found: Found) -> None:
+        self._note(name, found.note)
+        self._save(origin, found, back)
+        if name in LISTS:
+            self._lists -= 1
+            if not self._lists:
+                self._boards()
+
+    def _save(self, origin: str, found: Found, back: bool = True) -> int:
+        self.store.add_leads(found.leads)
+        new = self.store.save(origin, found, back)
+        self._read_new(origin)
+        return new
+
+    # Company boards.
+
+    def _companies(self) -> None:
+        """Each line of the companies file names a board, a careers page or just a company."""
+        for line in self.lines:
+            boards = find_boards(line)
+            self._listed += [Lead(b, interest=1) for b in boards]
+            if not boards and "companies" in self.team and self._due(line):
+                since = max(self.oldest, self.store.last_read(line).at - _OVERLAP)
+                self.crew.add("companies", partial(self._site_read, line), read_site, line, portal_searches(self.scope),
+                              " ".join(self.scope.locations[:1]), since)
+        self.store.add_leads(self._listed)
+        for lead in self._listed:
+            # The portals' own searches cover the other companies on these.
+            if lead.board.system in ("workable", "smartrecruiters") and self._wanted(lead) and self._due(lead.origin):
+                self._board(lead)
+
+    def _wanted(self, lead: Lead) -> bool:
+        return lead.board.system in self.team or ("companies" in self.team and lead in self._listed)
+
+    def _site_read(self, line: str, found: Found) -> None:
+        if found.note:
+            self.crew.notes.append(found.note)
+        self._save(line, found)
+
+    def _board(self, lead: Lead, searches: list[str] | None = None, then: Callable | None = None) -> None:
+        system = lead.board.system
+        lead = replace(lead, since=max(self.oldest, lead.since - _OVERLAP))
+        self.crew.add(system, then or partial(self._board_read, lead), read_lead, lead, self.scope.locations, searches)
+
+    def _board_read(self, lead: Lead, found: Found) -> None:
+        self._note(lead.board.system, found.note)
+        if found.complete or found.jobs:
+            self._save(lead.origin, found)
+
+    def _boards(self) -> None:
+        """Read the company boards, now that the lists have shown which are worth it."""
+        listed = {x.origin: x for x in self._listed}
+        for system in _READ_ALL:
+            due = [x for x in self.store.leads(system) if system in self.team or ("companies" in self.team and x.origin in listed)]
+            for lead in due[: _MOST.get(system)]:
+                self._board(lead)
+        if workday_blocked():
+            return
+        mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin)]
+        random.shuffle(mine)  # so that after a refusal the same ones are not always left
+        self._sites = [(x, self.scope.workday_searches or self.scope.titles) for x in mine]
+        if "workday" in self.team and self._due("bot workday", _WORKDAY_EVERY):
+            quick = self.scope.workday_quick or self.scope.titles
+            self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed]
+            self._deadline = time.monotonic() + _WORKDAY_SECONDS
+            self.store.save("bot workday", Found([]))
+        self._next_site()
+
+    def _next_site(self) -> None:
+        """One Workday site after the other. Postings found meanwhile are read in between."""
+        if self._sites and (self._sites[0][0] in self._listed or time.monotonic() < self._deadline):
+            lead, searches = self._sites.pop(0)
+            self._board(lead, searches, partial(self._site_done, lead))
+
+    def _site_done(self, lead: Lead, found: Found) -> None:
+        self._board_read(lead, found)
+        if not workday_blocked():
+            self._next_site()
+
+    # Google.
+
+    def _google(self, left: int) -> None:
+        """A few paid searches a day, taking turns through the titles. Stays inside the SerpApi plan."""
+        place = " ".join(self.scope.locations[:1])
+        for title in self.store.next_searches(self.scope.google_titles or self.scope.titles)[:left]:
+            # This records it before it is made, so that no search can go uncounted.
+            number = self.store.take_search(title, self.scope.google_per_day, search.PER_MONTH)
+            if number is None:
+                break
+            query = " ".join(filter(None, (title, place, self.scope.google_when)))
+            self.crew.add("google", partial(self._google_read, number), search.google_jobs, self.key, query)
+
+    def _google_read(self, number: int, result: tuple[list[Job], dict[Board, str]]) -> None:
+        jobs, boards = result
+        self.store.search_found(number, self._save(GOOGLE, Found(jobs, leads=[Lead(b, name, interest=1) for b, name in boards.items()])))
+        # LinkedIn may be the only link Google has, while the company has a board of its own.
+        known = self.store.companies()
+        for name in {j.company for j in jobs if j.source.startswith("linkedin") and name_key(j.company) not in known}:
+            self.crew.add("companies", self._found_boards, boards_of, name)
+
+    def _found_boards(self, leads: list[Lead]) -> None:
+        self.store.add_leads(leads)
+        for lead in leads:
+            self._board(lead)
+
+    # Single postings.
+
+    def _read_new(self, origin: str = "") -> None:
+        """Open the postings that have a fitting title, place and date, to see what they ask for."""
+        for job in self.store.unread(origin):
+            # A careers page may not say when a job was posted, while the posting itself does.
+            undated = not job.posted and job.source == "careers page"
+            if job.job_url in self._opened or (age_problem(job, self.scope) and not undated) or not place_fits(job, self.scope):
+                continue
+            self._opened.add(job.job_url)
+            self.crew.add(_site(job), partial(self._posting_read, job), read_description, job, urgent=True)
+
+    def _posting_read(self, job: Job, error: FetchError | None) -> None:
+        if error is None:
+            self.store.described(job)
+        elif error.status in (404, 410):
+            self.store.gone(job)
+        elif error.status in (401, 403, 406, 451) and "blocking bots" not in str(error):
+            self.store.unreadable(job)
+        # Otherwise the site was busy, and the next run tries again.
+
+    def check(self) -> None:
+        """See whether jobs are still open that no list has shown lately, or whose list may be wrong."""
+        stale = self.store.to_check(_MAYBE_CLOSED, _CHECKS)
+        exchange = [j for j in stale if j.source == "nlx"]
+        for start in range(0, len(exchange), 15):
+            part = exchange[start : start + 15]
+            self.crew.add("nlx", partial(self._exchange_told, part), nlx_open, [j.job_url for j in part])
+        for job in stale:
+            if job.source != "nlx":
+                self.crew.add(_site(job), partial(self.store.checked, job), still_open, job)
+
+    def follow(self) -> None:
+        """Find the employer's own page for jobs that a job board only passes along, once for each job."""
+        self.store.follow_twins(_HIDDEN, same_title)
+        # Each kind gets its own turn: the exchange's thousands of links must not crowd out the hidden boards' jobs.
+        for job in self.store.to_follow(_HIDDEN, _FOLLOWS) + self.store.to_follow(_FOLLOWED, _FOLLOWS):
+            # Guessed boards are one at a time: Workable turns away quick readers.
+            find = partial(employer_of, known=self.store.known_boards(job.company)) if job.source in _HIDDEN else employer_of
+            self.crew.add("guesses" if job.source in _HIDDEN else "links", partial(self._followed, job), find, job)
+
+    def _followed(self, job: Job, link: str | None) -> None:
+        if link is not None:  # None: a site didn't answer, so the next run tries again
+            self.store.followed(job, link)
+
+    def _exchange_told(self, jobs: list[Job], still: set[str]) -> None:
+        for job in jobs:
+            self.store.checked(job, job.job_url in still)
+
+
+def employer_of(job: Job, known=()) -> str | None:
+    """The employer's page, from the exchange's id in the job's link if it has one, else from its apply link."""
+    if job.source in _HIDDEN:
+        return on_own_board(job.company, job.title, known=known)
+    return employer_link(job.job_url if GUID.match(job.job_url) else job.apply_url)
+
+
+def _site(job: Job) -> str:
+    """Whose pace applies to reading a posting."""
+    link = job.detail_url or job.apply_url
+    for system, host in (("workday", "myworkdayjobs.com/"), ("oracle", "oraclecloud.com/")):
+        if host in link:
+            return system
+    return job.source if job.detail_url else ".".join((urlsplit(link).hostname or "").split(".")[-2:])
+
+
+def place_fits(job: Job, scope: Scope) -> bool:
+    """Whether the job is in a wanted place, or does not say where it is."""
+    return scope.covers(job.location)
+
+
+def age_problem(job: Job, scope: Scope) -> str:
+    """Why the job's age rules it out, or an empty string."""
+    if scope.skip_days and not job.posted:
+        return "does not say when it was posted"
+    if scope.skip_days and job.posted[:10] < (date.today() - timedelta(days=scope.skip_days)).isoformat():
+        return f"posted over {scope.skip_days} days ago, on {job.posted[:10]}"
+    return ""

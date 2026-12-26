@@ -1,0 +1,15 @@
+.env
+*.key
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+static-files/
+.DS_Store
+.env.*
+!.env.example
+
+# The settings live in the private repository HeminMaru/job-bots; a run fetches them (.github/workflows/run.yml).
+bots.toml
+companies.txt
+private/

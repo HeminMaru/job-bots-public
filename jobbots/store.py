@@ -1,0 +1,506 @@
+"""The Postgres database: every job ever found, which lists were read when, and what the bots remember."""
+
+from __future__ import annotations
+
+import html
+import inspect
+import json
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from . import core
+from .boards import Board
+from .core import Job, company_key, name_key, neatness, posted_moment
+from .portals import DAY, Found, Lead
+from .scope import Scope
+from .screen import plain
+
+HOUR = 3600
+ACTIVE_DAYS = 3  # a job not seen for longer counts as closed until its link has been checked
+_FRUITFUL = 5 * HOUR  # boards that have had jobs in the field are read again this soon
+DAILY = 20 * HOUR
+_SELDOM = 68 * HOUR  # no list of companies with U.S. jobs names it
+_WORKDAY = 10 * DAY  # Workday makes its readers go slowly
+_LISTED = 2 * DAY  # what a list of jobs has shown is as good as reading the board
+_SEEN_AGAIN = 6 * HOUR  # a job seen again sooner than this is not written again
+
+_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS companies (  -- kept for good, so that facts about a company can refer to its id
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE  -- the same for all spellings of the name; see company_key
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    job_url TEXT NOT NULL,                -- unique; see the index jobs_url
+    title TEXT NOT NULL,
+    company_id INTEGER NOT NULL REFERENCES companies,
+    location TEXT NOT NULL,
+    posted TEXT NOT NULL,                 -- the day, as 2026-12-31; empty if not known
+    posted_at DOUBLE PRECISION,           -- the moment, if the site gives one; all moments are Unix seconds
+    fits BOOLEAN NOT NULL,                -- whether the title is in the field that the bots look for
+    apply_url TEXT,                       -- NULL if it is the same as job_url, as for most jobs
+    source TEXT NOT NULL,
+    origin TEXT NOT NULL,                 -- the job list that it was last seen on
+    detail_url TEXT NOT NULL,
+    description TEXT,                     -- NULL until it has been read; empty if its site refuses bots
+    first_seen DOUBLE PRECISION NOT NULL,
+    last_seen DOUBLE PRECISION NOT NULL,  -- when it was last known to be open or, if closed, found closed
+    link_day TEXT,                        -- when its link was last opened to check that
+    closed TEXT,                          -- the day the job disappeared
+    reading JSONB,                        -- what the description asks for and offers; see reading.py
+    reading_version TEXT,
+    changed DOUBLE PRECISION NOT NULL DEFAULT extract(epoch FROM clock_timestamp()),  -- anything that a portal shows
+    employer_url TEXT                     -- the employer's own page past a job board's link; '' if none; see links.py
+);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS employer_url TEXT;
+-- Links are long, so the index holds a fingerprint of each. Look jobs up by it: see _AT.
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_url ON jobs ((md5(job_url)::uuid));
+CREATE INDEX IF NOT EXISTS jobs_company ON jobs (company_id);
+CREATE INDEX IF NOT EXISTS jobs_origin ON jobs (origin);
+CREATE INDEX IF NOT EXISTS jobs_fits ON jobs (last_seen) WHERE fits AND closed IS NULL;
+CREATE TABLE IF NOT EXISTS reads (  -- every job list read
+    origin TEXT PRIMARY KEY,
+    at DOUBLE PRECISION NOT NULL,       -- when
+    back_at DOUBLE PRECISION NOT NULL,  -- when it was last read all the way back to the age limit
+    tag TEXT NOT NULL                   -- what its site calls that version of it
+);
+CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value JSONB NOT NULL);
+CREATE TABLE IF NOT EXISTS searches (  -- every paid search made
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    day TEXT NOT NULL, title TEXT NOT NULL, found INTEGER
+);
+CREATE TABLE IF NOT EXISTS boards (  -- company job boards that the bots have found
+    origin TEXT PRIMARY KEY, system TEXT NOT NULL, slug TEXT NOT NULL, host TEXT NOT NULL,
+    company TEXT NOT NULL, interest INTEGER NOT NULL,
+    seen DOUBLE PRECISION NOT NULL DEFAULT 0  -- when a list last covered all its jobs
+);
+DROP TABLE IF EXISTS sponsors CASCADE;  -- h1b's first form, of December 2026; open_jobs is made again below
+CREATE TABLE IF NOT EXISTS h1b (  -- H-1B visa filings that a company's name leads to, in the year in notes 'h1b'; see sponsors.py
+    key TEXT PRIMARY KEY,      -- as companies.key, so that companies found later match too
+    name TEXT,                 -- the employer as it filed, if its name is not the key's
+    how TEXT,                  -- how the key leads to it, if not by its own name: trade, start or initials
+    filings INTEGER NOT NULL,
+    security INTEGER NOT NULL, -- for security, IT audit and GRC jobs
+    junior INTEGER NOT NULL,   -- at the two lowest wage levels
+    new_hires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS too_old (  -- links of jobs past the age limit or in other places, so that they are not opened again
+    job_url TEXT PRIMARY KEY, day TEXT NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION mark_changed() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF (OLD.title, OLD.company_id, OLD.location, OLD.posted, OLD.posted_at, OLD.apply_url, OLD.employer_url, OLD.reading)
+       IS DISTINCT FROM (NEW.title, NEW.company_id, NEW.location, NEW.posted, NEW.posted_at, NEW.apply_url, NEW.employer_url, NEW.reading) THEN
+        NEW.changed = extract(epoch FROM clock_timestamp());
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER jobs_changed BEFORE UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION mark_changed();
+
+-- What portals may read. They rely on these columns and on nothing else here.
+CREATE OR REPLACE VIEW open_jobs AS
+    SELECT jobs.id, job_url, title, companies.name AS company, location, posted, posted_at, coalesce(nullif(employer_url, ''), apply_url, job_url) AS apply_url, source, first_seen, changed, reading,
+        (SELECT jsonb_strip_nulls(to_jsonb(h) - 'key') || (SELECT value FROM notes WHERE name = 'h1b') FROM h1b AS h WHERE h.key = companies.key) AS sponsor
+    FROM jobs JOIN companies ON companies.id = company_id
+    WHERE fits AND closed IS NULL AND last_seen > extract(epoch FROM now()) - {ACTIVE_DAYS * DAY};
+CREATE OR REPLACE VIEW last_run AS SELECT value FROM notes WHERE name = 'last_run';
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'portal') THEN GRANT SELECT ON open_jobs, last_run TO portal; END IF;
+END $$;
+"""
+_AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
+_LOCK = 7_205_914  # held during a run, so that two never work at once
+
+
+@dataclass(frozen=True)
+class Read:
+    """When a job list was last read. Zero means never."""
+
+    at: float = 0
+    back_at: float = 0
+    tag: str = ""
+
+
+def _clean(text: str) -> str:
+    """Without the characters that Postgres refuses."""
+    return text.replace("\0", "").encode("utf-8", "replace").decode()
+
+
+class Store:
+    """Used from one thread only. Each method is one transaction."""
+
+    def __init__(self, url: str, today: date, scope: Scope | None = None) -> None:
+        self.scope = scope or Scope()
+        self.oldest = (today - timedelta(days=self.scope.skip_days)).isoformat() if self.scope.skip_days else ""
+        self.today = today
+        # No single statement may hang a run: a lock waited on for 2 minutes, or a query over 15, is an error instead.
+        self.db = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=30)
+        self.db.execute("SET lock_timeout = '2min'")
+        self.db.execute("SET statement_timeout = '15min'")
+        self.db.execute("SET client_min_messages = warning")
+        with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK + 1,))  # two may start at once
+            self.db.execute(_SCHEMA)
+        self._too_old = {r["job_url"] for r in self.db.execute("SELECT job_url FROM too_old")}
+        if scope:
+            self._mark_titles()
+            self._merge_companies()
+
+    def alone(self) -> bool:
+        """Claim the database for one run. False if another run is at work. Ends when the store is closed."""
+        return self.db.execute("SELECT pg_try_advisory_lock(%s) AS mine", (_LOCK,)).fetchone()["mine"]
+
+    def _mark_titles(self) -> None:
+        """When the field changes, look again at every saved job, and read again the lists that depend on titles."""
+        scope = self.scope
+        wanted = [scope.titles, scope.exclude, scope.locations, scope.workday_searches, scope.workday_quick]
+        before = self.note("wanted")
+        if before == wanted:
+            return
+        with self.db.transaction():
+            changed = [(r["id"], not r["fits"]) for r in self.db.execute("SELECT id, title, fits FROM jobs") if scope.wants(r["title"]) != r["fits"]]
+            for fits in (True, False):
+                self.db.execute("UPDATE jobs SET fits = %s WHERE id = ANY(%s)", (fits, [i for i, now in changed if now == fits]))
+            if not before or before[2:] != wanted[2:]:
+                self.db.execute("DELETE FROM reads")
+            elif before[0] != wanted[0] or not set(before[1]) <= set(wanted[1]):
+                # All jobs on company boards are saved already, whatever their title. The exchange is asked
+                # for the titles themselves, so a new one makes a new search.
+                self.db.execute("""DELETE FROM reads WHERE origin NOT LIKE 'bot opendata%' AND origin NOT LIKE 'bot nlx%'
+                                   AND origin NOT IN (SELECT origin FROM boards WHERE system != 'workday')""")
+            self.keep_note("wanted", wanted)
+
+    def _merge_companies(self) -> None:
+        """When the rule for telling companies apart changes, go through all that are saved."""
+        rule = [sorted(core._LEGAL), *(inspect.getsource(f) for f in (core.company_words, company_key, neatness))]
+        if self.note("companies") == rule:
+            return
+        with self.db.transaction():
+            alike: dict[str, list[dict]] = defaultdict(list)
+            for row in self.db.execute("SELECT id, name FROM companies ORDER BY id"):
+                alike[company_key(row["name"])].append(row)
+            best = {key: max(rows, key=lambda r: neatness(r["name"])) for key, rows in alike.items()}
+            others = [(r["id"], best[key]["id"]) for key, rows in alike.items() for r in rows if r is not best[key]]
+            lists = [i for i, _ in others], [i for _, i in others]
+            self.db.execute("UPDATE jobs SET company_id = x.best FROM unnest(%s::int[], %s::int[]) x(id, best) WHERE company_id = x.id", lists)
+            self.db.execute("DELETE FROM companies WHERE id = ANY(%s)", (lists[0],))
+            self.db.execute("UPDATE companies SET key = 'old ' || id")  # a key may pass from one to another
+            self.db.execute("UPDATE companies SET key = x.key FROM unnest(%s::int[], %s::text[]) x(id, key) WHERE companies.id = x.id",
+                            ([r["id"] for r in best.values()], list(best)))
+            self.keep_note("companies", rule)
+
+    def _company_ids(self, names: set[str]) -> dict[str, int]:
+        """The company that each name stands for. New ones are added, and a neater spelling replaces a name."""
+        spelled = {name: " ".join(html.unescape(_clean(name)).split()) for name in names}
+        best: dict[str, str] = {}
+        for name in sorted(spelled.values()):
+            if (key := company_key(name)) not in best or neatness(name) > neatness(best[key]):
+                best[key] = name
+        known = {r["key"]: r for r in self.db.execute("SELECT id, name, key FROM companies WHERE key = ANY(%s)", (list(best),))}
+        ids = {key: r["id"] for key, r in known.items()}
+        if new := [key for key in best if key not in known]:
+            rows = self.db.execute("INSERT INTO companies (name, key) SELECT * FROM unnest(%s::text[], %s::text[]) RETURNING id, key", ([best[k] for k in new], new))
+            ids |= {r["key"]: r["id"] for r in rows}
+        for key, row in known.items():
+            if neatness(best[key]) > neatness(row["name"]):
+                self.db.execute("UPDATE companies SET name = %s WHERE id = %s", (best[key], row["id"]))
+                self.db.execute("UPDATE jobs SET changed = extract(epoch FROM clock_timestamp()) WHERE company_id = %s AND fits", (row["id"],))
+        return {name: ids[company_key(tidy)] for name, tidy in spelled.items()}
+
+    def close(self) -> None:
+        self.db.close()
+
+    def note(self, name: str, default: object = None) -> object:
+        """Something remembered between runs."""
+        row = self.db.execute("SELECT value FROM notes WHERE name = %s", (name,)).fetchone()
+        return row["value"] if row else default
+
+    def keep_note(self, name: str, value: object) -> None:
+        self.db.execute("INSERT INTO notes VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = excluded.value", (name, Jsonb(value)))
+
+    def forget_old(self) -> int:
+        """Delete jobs past the age limit. Says how many. One without a date is past it once first seen that long ago."""
+        if not self.oldest:
+            return 0
+        noon = time.mktime(date.fromisoformat(self.oldest).timetuple())
+        old = "CASE WHEN posted = '' THEN first_seen < %s ELSE left(posted, 10) < %s END"
+        with self.db.transaction():
+            # Lists that give no dates would otherwise bring these back as new jobs.
+            self.db.execute(f"INSERT INTO too_old SELECT job_url, %s FROM jobs WHERE posted = '' AND {old} ON CONFLICT DO NOTHING",
+                            (self.today.isoformat(), noon, self.oldest))
+            return self.db.execute(f"DELETE FROM jobs WHERE {old}", (noon, self.oldest)).rowcount
+
+    # Which lists to read.
+
+    def last_read(self, origin: str) -> Read:
+        row = self.db.execute("SELECT at, back_at, tag FROM reads WHERE origin = %s", (origin,)).fetchone()
+        return Read(**row) if row else Read()
+
+    def boards_read(self) -> frozenset[str]:
+        """The company boards that have been read directly."""
+        return frozenset(r["origin"] for r in self.db.execute("SELECT origin FROM boards JOIN reads USING (origin)"))
+
+    def add_leads(self, leads: Iterable[Lead]) -> None:
+        # One statement may not touch the same row twice.
+        one: dict[str, Lead] = {}
+        for x in leads:
+            if (old := one.get(x.origin)) is None or (x.interest, x.seen, bool(x.company)) > (old.interest, old.seen, bool(old.company)):
+                one[x.origin] = x
+        if not one:
+            return
+        rows = [(x.origin, x.board.system, x.board.slug, x.board.host, _clean(x.company), x.interest, float(x.seen)) for x in one.values()]
+        self.db.execute(
+            """INSERT INTO boards (origin, system, slug, host, company, interest, seen)
+               SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::float8[])
+               ON CONFLICT (origin) DO UPDATE SET interest = greatest(boards.interest, excluded.interest), seen = greatest(boards.seen, excluded.seen),
+                   company = CASE WHEN boards.company = '' THEN excluded.company ELSE boards.company END
+               WHERE excluded.interest > boards.interest OR excluded.seen > boards.seen OR (boards.company = '' AND excluded.company != '')""",
+            [list(column) for column in zip(*rows, strict=True)],
+        )
+
+    def leads(self, system: str) -> list[Lead]:
+        """The boards of one system to read now: those with jobs in the field, then the most promising, then the longest unread."""
+        rows = self.db.execute(
+            """WITH known AS (
+                   SELECT b.*, r.at, r.tag,
+                          EXISTS (SELECT 1 FROM jobs j WHERE j.origin = b.origin AND j.fits AND j.closed IS NULL) AS fruitful
+                   FROM boards b LEFT JOIN reads r USING (origin) WHERE b.system = %(system)s)
+               SELECT * FROM known WHERE CASE
+                   WHEN at IS NULL THEN interest > 0 OR %(now)s - seen > %(listed)s
+                   WHEN system = 'workday' THEN %(now)s - at > CASE WHEN fruitful THEN %(daily)s ELSE %(workday)s END
+                   -- Only large employers use Oracle.
+                   ELSE %(now)s - at > CASE WHEN fruitful THEN %(fruitful)s WHEN seen > 0 OR system = 'oracle' THEN %(daily)s ELSE %(seldom)s END
+                   END
+               ORDER BY fruitful DESC, CASE WHEN at IS NULL THEN interest ELSE 0 END DESC, at NULLS FIRST, origin""",
+            {"system": system, "now": time.time(), "listed": _LISTED, "daily": DAILY, "workday": _WORKDAY, "fruitful": _FRUITFUL, "seldom": _SELDOM},
+        )
+        return [Lead(Board(system, r["slug"], r["host"]), r["company"], r["interest"], r["seen"], r["tag"] or "", r["at"] or 0) for r in rows]
+
+    def companies(self) -> set[str]:
+        """Names of the companies whose boards are known."""
+        return {name_key(x) for row in self.db.execute("SELECT slug, company FROM boards") for x in row.values()}
+
+    def coverage(self) -> dict[str, tuple[int, int]]:
+        """For each hiring system, how many boards are known and how many have been read."""
+        rows = self.db.execute("SELECT system, count(*) AS known, count(r.at) AS read FROM boards LEFT JOIN reads r USING (origin) GROUP BY system")
+        return {r["system"]: (r["known"], r["read"]) for r in rows}
+
+    # Paid searches.
+
+    def searches_since(self, days: int) -> int:
+        """Paid searches made today and on this many days before it."""
+        first = (self.today - timedelta(days=days)).isoformat()
+        return self.db.execute("SELECT count(*) AS n FROM searches WHERE day >= %s", (first,)).fetchone()["n"]
+
+    def take_search(self, title: str, per_day: int, per_month: int) -> int | None:
+        """Record a paid search before it is made, or say None if none is left. Safe if two runs ask at once."""
+        with self.db.transaction():
+            self.db.execute("LOCK TABLE searches IN EXCLUSIVE MODE")
+            if self.searches_since(0) >= per_day or self.searches_since(30) >= per_month:
+                return None
+            return self.db.execute("INSERT INTO searches (day, title) VALUES (%s, %s) RETURNING id", (self.today.isoformat(), title)).fetchone()["id"]
+
+    def search_found(self, number: int, new: int) -> None:
+        self.db.execute("UPDATE searches SET found = %s WHERE id = %s", (new, number))
+
+    def next_searches(self, titles: list[str]) -> list[str]:
+        """The titles, those never searched for or longest ago first."""
+        last = {r["title"]: r["day"] for r in self.db.execute("SELECT title, max(day) AS day FROM searches GROUP BY title")}
+        return sorted(titles, key=lambda t: last.get(t, ""))
+
+    # Jobs.
+
+    def save(self, origin: str, found: Found, back: bool = True) -> int:
+        """Add new jobs, note the known ones as still open, and close those that are gone. Says how many are new.
+
+        `back` tells that the list was read all the way back to the age limit.
+        """
+        now, before, new = time.time(), self.last_read(origin), 0
+        # A list that gives no dates: what it did not have last time was posted since then.
+        since = date.fromtimestamp(before.at).isoformat() if before.at else ""
+        with self.db.transaction():
+            if found.jobs is None:
+                if found.full:
+                    self.db.execute("UPDATE jobs SET last_seen = %s WHERE origin = %s AND closed IS NULL AND last_seen < %s",
+                                    (now, origin, now - _SEEN_AGAIN))
+            else:
+                listed = [j for j in found.jobs if j.job_url not in self._too_old and self.scope.covers(j.location)]
+                new = self._save_jobs(origin, listed, now, since, close=found.complete and found.full)
+            if found.complete:
+                self.db.execute(
+                    """INSERT INTO reads VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (origin) DO UPDATE SET at = excluded.at, back_at = excluded.back_at, tag = excluded.tag""",
+                    (origin, now, now if back else before.back_at, found.tag))
+        return new
+
+    def _save_jobs(self, origin: str, jobs: list[Job], now: float, since: str, close: bool) -> int:
+        """Save a list in one go, since a trip to the database for each job would take hours."""
+        one: dict[str, Job] = {}
+        for j in jobs:
+            if j.job_url not in one or j.text or not one[j.job_url].text:
+                one[j.job_url] = j
+        if not one and not close:
+            return 0
+        self.db.execute("""CREATE TEMP TABLE incoming (job_url TEXT, title TEXT, company_id INTEGER, location TEXT, posted TEXT, posted_at FLOAT8,
+                           fits BOOLEAN, apply_url TEXT, source TEXT, detail_url TEXT, description TEXT, seen FLOAT8, sure BOOLEAN, old BOOLEAN,
+                           key UUID PRIMARY KEY GENERATED ALWAYS AS (md5(job_url)::uuid) STORED) ON COMMIT DROP""")
+        companies = self._company_ids({j.company for j in one.values()})
+        with self.db.cursor().copy("COPY incoming FROM STDIN") as copy:
+            for j in one.values():
+                title = _clean(" ".join(html.unescape(j.title).split()))
+                day, moment = posted_moment(j.posted, self.today)
+                fits = self.scope.wants(title)
+                link, apply = _clean(j.job_url), _clean(j.apply_url)
+                # Descriptions are kept only for titles in the field; the others would make the database many times larger.
+                copy.write_row((
+                    link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
+                    _clean(j.detail_url), _clean(plain(j.text)) if j.text and fits else None, j.seen or now,
+                    j.direct and j.seen is None, bool(day) and day[:10] < self.oldest))
+        self.db.execute("ANALYZE incoming")
+        # An employer's own date shows that a list had it wrong.
+        self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
+        self.db.execute("UPDATE jobs SET last_seen = i.seen, closed = NULL FROM incoming i WHERE i.old AND md5(jobs.job_url)::uuid = i.key")
+        # A job keeps its first date, and its place once the description has been read.
+        new = self.db.execute(
+            """WITH saved AS (
+                INSERT INTO jobs (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, origin, detail_url, description, first_seen, last_seen)
+                SELECT * FROM (
+                    SELECT i.job_url, i.title, i.company_id, i.location,
+                           CASE WHEN i.posted = '' AND k.job_url IS NULL THEN %(since)s ELSE i.posted END AS posted, i.posted_at,
+                           i.fits, i.apply_url, i.source, %(origin)s, i.detail_url, i.description, %(now)s::float8, i.seen
+                    FROM incoming i LEFT JOIN jobs k ON md5(k.job_url)::uuid = i.key WHERE NOT i.old) x
+                WHERE posted = '' OR left(posted, 10) >= %(oldest)s
+                ON CONFLICT ((md5(job_url)::uuid)) DO UPDATE SET title = excluded.title, fits = excluded.fits,
+                    company_id = CASE WHEN jobs.description IS NULL THEN excluded.company_id ELSE jobs.company_id END,
+                    location = CASE WHEN jobs.description IS NULL AND excluded.location != '' THEN excluded.location ELSE jobs.location END,
+                    posted = CASE WHEN jobs.posted = '' OR (jobs.posted_at IS NULL AND excluded.posted_at IS NOT NULL)
+                             THEN excluded.posted ELSE jobs.posted END,
+                    posted_at = coalesce(jobs.posted_at, excluded.posted_at),
+                    description = coalesce(nullif(jobs.description, ''), excluded.description, jobs.description),
+                    apply_url = excluded.apply_url, origin = excluded.origin, detail_url = excluded.detail_url,
+                    closed = CASE WHEN excluded.last_seen > jobs.last_seen THEN NULL ELSE jobs.closed END,
+                    last_seen = greatest(jobs.last_seen, excluded.last_seen)
+                WHERE excluded.last_seen > jobs.last_seen + %(again)s OR (jobs.closed IS NOT NULL AND excluded.last_seen > jobs.last_seen)
+                   OR (jobs.title, jobs.fits, jobs.origin, jobs.apply_url, jobs.detail_url)
+                      IS DISTINCT FROM (excluded.title, excluded.fits, excluded.origin, excluded.apply_url, excluded.detail_url)
+                   OR (jobs.posted_at IS NULL AND excluded.posted_at IS NOT NULL) OR (jobs.posted = '' AND excluded.posted != '')
+                   OR (coalesce(jobs.description, '') = '' AND excluded.description IS NOT NULL)
+                RETURNING xmax = 0 AS new)
+               SELECT count(*) FILTER (WHERE new) AS n FROM saved""",
+            {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN},
+        ).fetchone()["n"]
+        if close:
+            self.db.execute(
+                """UPDATE jobs SET closed = %s, last_seen = %s WHERE origin = %s AND closed IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.key = md5(jobs.job_url)::uuid)""", (self.today.isoformat(), now, origin))
+        self.db.execute("DROP TABLE incoming")
+        return new
+
+    def _jobs(self, where: str, *values: object) -> list[Job]:
+        rows = self.db.execute(
+            f"""SELECT title, companies.name AS company, location, coalesce(apply_url, job_url) AS apply_url, job_url, source, posted, posted_at, detail_url, last_seen
+                FROM jobs JOIN companies ON companies.id = company_id WHERE fits AND closed IS NULL AND {where}""", values)
+        return [Job(r["title"], r["company"], r["location"], r["apply_url"], r["job_url"], r["source"], r["posted"],
+                    posted_at=r["posted_at"], detail_url=r["detail_url"], seen=r["last_seen"]) for r in rows]
+
+    def unread(self, origin: str = "") -> list[Job]:
+        """Jobs in the field whose description has not been read, on one list or on all."""
+        return self._jobs("description IS NULL AND origin = %s ORDER BY jobs.id", origin) if origin else self._jobs("description IS NULL ORDER BY jobs.id")
+
+    def described(self, job: Job) -> None:
+        """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""
+        day, moment = posted_moment(job.posted, self.today)
+        with self.db.transaction():
+            if (day and day[:10] < self.oldest) or not self.scope.covers(job.location):
+                self._too_old.add(job.job_url)
+                self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
+                self.db.execute(f"DELETE FROM jobs WHERE {_AT}", (job.job_url,))
+            company = self._company_ids({job.company})[job.company]
+            self.db.execute(
+                f"""UPDATE jobs SET description = %s, company_id = %s, location = %s, posted = %s, last_seen = %s,
+                       posted_at = CASE WHEN posted = %s THEN coalesce(posted_at, %s) ELSE %s END WHERE {_AT}""",
+                (_clean(job.text), company, _clean(job.location), day, time.time(), day, moment, moment, job.job_url),
+            )
+
+    def to_follow(self, sources: Iterable[str], most: int) -> list[Job]:
+        """Open jobs in the field, from job boards that only pass visitors on, whose employer's page isn't known yet."""
+        return self._jobs("fits AND closed IS NULL AND employer_url IS NULL AND source = ANY(%s) ORDER BY first_seen DESC LIMIT %s",
+                          list(sources), most)
+
+    def follow_twins(self, sources: Iterable[str], same: Callable[[str], str]) -> int:
+        """Give jobs from these job boards the employer's link when the employer's own board has the same job saved."""
+        aggregators = list(core._AGGREGATORS)
+        rows = self.db.execute(
+            """SELECT a.id, a.title, b.title AS twin, coalesce(b.apply_url, b.job_url) AS link FROM jobs a
+               JOIN jobs b ON b.company_id = a.company_id AND b.closed IS NULL AND NOT b.source LIKE ANY(%s)
+               WHERE a.fits AND a.closed IS NULL AND a.employer_url IS NULL AND a.source = ANY(%s) ORDER BY b.last_seen DESC""",
+            ([f"{s}%" for s in aggregators], list(sources))).fetchall()
+        found: dict[int, str] = {}
+        for r in rows:
+            if r["id"] not in found and same(r["title"]) == same(r["twin"]):
+                found[r["id"]] = r["link"]
+        if found:
+            self.db.execute("UPDATE jobs SET employer_url = x.link FROM unnest(%s::bigint[], %s::text[]) x(id, link) WHERE jobs.id = x.id",
+                            (list(found), [_clean(v) for v in found.values()]))
+        return len(found)
+
+    def known_boards(self, company: str) -> list[tuple[str, str, str]]:
+        """(system, slug, host) of the boards already found for a company of this name (read once per run)."""
+        if getattr(self, "_boards_by_name", None) is None:
+            self._boards_by_name: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+            for r in self.db.execute("SELECT system, slug, host, company FROM boards WHERE company != ''"):
+                self._boards_by_name[core.name_key(r["company"])].append((r["system"], r["slug"], r["host"] or ""))
+        return self._boards_by_name.get(core.name_key(company), []) if core.name_key(company) else []
+
+    def followed(self, job: Job, link: str) -> None:
+        """Keep the employer's own page for the job ('' if there is none), so that it is looked for only once."""
+        self.db.execute(f"UPDATE jobs SET employer_url = %s WHERE {_AT}", (_clean(link), job.job_url))
+
+    def unreadable(self, job: Job) -> None:
+        """Note that a posting's site does not let bots read it, so that it is not asked again."""
+        self.db.execute(f"UPDATE jobs SET description = '' WHERE {_AT}", (job.job_url,))
+
+    def digest(self, read: Callable[[str, str, str], dict], version: str) -> int:
+        """Work out what each new description says, and all of them again when the rules have changed."""
+        done = 0
+        while rows := self.db.execute(
+            """SELECT id, title, location, description FROM jobs WHERE fits AND closed IS NULL AND description != ''
+               AND reading_version IS DISTINCT FROM %s ORDER BY id LIMIT 200""", (version,)).fetchall():
+            found = [(json.dumps(read(r["title"], r["location"], r["description"])), r["id"]) for r in rows]
+            self.db.execute("UPDATE jobs SET reading = x.reading::jsonb, reading_version = %s FROM unnest(%s::text[], %s::bigint[]) x(reading, id) WHERE jobs.id = x.id",
+                            (version, [f for f, _ in found], [i for _, i in found]))
+            done += len(rows)
+        return done
+
+    # Whether jobs are still open.
+
+    def to_check(self, unsure: Iterable[str], most: int) -> list[Job]:
+        """Jobs to open once a day: those no list has shown lately, and those from lists that keep closed jobs."""
+        return self._jobs("""(source = ANY(%s) OR last_seen < %s) AND link_day IS DISTINCT FROM %s
+                             ORDER BY link_day NULLS FIRST, first_seen DESC LIMIT %s""",
+                          list(unsure), time.time() - DAILY, self.today.isoformat(), most)
+
+    def checked(self, job: Job, is_open: bool | None) -> None:
+        """Note what opening a posting showed. None means its site would not tell."""
+        with self.db.transaction():
+            self.db.execute(f"UPDATE jobs SET link_day = %s WHERE {_AT}", (self.today.isoformat(), job.job_url))
+            if is_open:
+                self.db.execute(f"UPDATE jobs SET last_seen = %s WHERE {_AT}", (time.time(), job.job_url))
+            elif is_open is False:
+                self.gone(job)
+
+    def gone(self, job: Job) -> None:
+        self.db.execute(f"UPDATE jobs SET closed = %s, last_seen = %s WHERE {_AT}", (self.today.isoformat(), time.time(), job.job_url))
+
+    def saved(self) -> dict[str, tuple[int, int]]:
+        """For each source, how many jobs are saved and how many of them are in the field."""
+        rows = self.db.execute("SELECT source, count(*) AS n, count(*) FILTER (WHERE fits) AS fits FROM jobs GROUP BY source")
+        return {r["source"]: (r["n"], r["fits"]) for r in rows}

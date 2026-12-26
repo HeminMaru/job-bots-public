@@ -1,0 +1,6 @@
+services:
+  bots:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    logging: {options: {max-size: 10m, max-file: "3"}}
