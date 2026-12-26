@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import inspect
 import json
+import random
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -31,6 +32,7 @@ _SELDOM = 68 * HOUR  # no list of companies with U.S. jobs names it
 _WORKDAY = 10 * DAY  # Workday makes its readers go slowly
 _LISTED = 2 * DAY  # what a list of jobs has shown is as good as reading the board
 _SEEN_AGAIN = 6 * HOUR  # a job seen again sooner than this is not written again
+_TRIES = 3  # a save that two runs collide on is tried this often
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS companies (  -- kept for good, so that facts about a company can refer to its id
@@ -367,9 +369,23 @@ class Store:
 
         `back` tells that the list was read all the way back to the age limit.
         """
-        now, before, new = time.time(), self.last_read(origin), 0
+        now, before = time.time(), self.last_read(origin)
         # A list that gives no dates: what it did not have last time was posted since then.
         since = date.fromtimestamp(before.at).isoformat() if before.at else ""
+        # Bots that work side by side may lock the same jobs or companies in a different order. Postgres then
+        # undoes one of the saves whole (DeadlockDetected), so it is simply made again, after a short random wait.
+        for tried in range(1, _TRIES + 1):
+            try:
+                return self._save(origin, found, back, now, before, since)
+            except psycopg.errors.DeadlockDetected:
+                if tried == _TRIES:
+                    raise
+                time.sleep(random.uniform(1, 5) * tried)
+        raise AssertionError("not reached")
+
+    def _save(self, origin: str, found: Found, back: bool, now: float, before: Read, since: str) -> int:
+        """`save`, in one transaction: all of it is saved, or none."""
+        new = 0
         with self.db.transaction():
             if found.jobs is None:
                 if found.full:

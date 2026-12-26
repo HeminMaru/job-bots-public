@@ -1,6 +1,7 @@
 import threading
 from datetime import date
 
+import psycopg
 import pytest
 from conftest import visible
 
@@ -343,3 +344,34 @@ def test_jobs_taken_down_are_deleted_but_not_those_of_a_list_that_stopped_answer
     assert store.forget_gone() == 1
     assert sorted(r["job_url"][-1] for r in store.db.execute("SELECT job_url FROM jobs")) == ["1", "3"]
 
+
+
+def test_a_save_undone_by_a_deadlock_is_made_again_whole(opened, clock, monkeypatch):
+    store = opened()
+    store.save("x", Found([job(1, posted=clock.ago(1))]))
+    monkeypatch.setattr("jobbots.store.time.sleep", lambda seconds: None)
+    real, collided = store._save_jobs, []
+
+    def collides_once(*args, **kw):
+        saved = real(*args, **kw)  # the work is done, then Postgres undoes it
+        if not collided:
+            collided.append(True)
+            raise psycopg.errors.DeadlockDetected("deadlock detected")
+        return saved
+
+    monkeypatch.setattr(store, "_save_jobs", collides_once)
+    assert store.save("x", Found([job(1, posted=clock.ago(1)), job(2, posted=clock.ago(1))], full=True)) == 1
+    assert collided and sorted(j.job_url for j in visible(store)) == ["https://a.co/1", "https://a.co/2"]
+
+
+def test_a_save_that_keeps_colliding_is_given_up(opened, clock, monkeypatch):
+    store = opened()
+    monkeypatch.setattr("jobbots.store.time.sleep", lambda seconds: None)
+
+    def collides(*args, **kw):
+        raise psycopg.errors.DeadlockDetected("deadlock detected")
+
+    monkeypatch.setattr(store, "_save_jobs", collides)
+    with pytest.raises(psycopg.errors.DeadlockDetected):
+        store.save("x", Found([job(1, posted=clock.ago(1))]))
+    assert visible(store) == [] and store.last_read("x").at == 0
