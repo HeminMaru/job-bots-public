@@ -52,7 +52,10 @@ usage page after a few days before making it more often.
 **Or on GitHub Actions**, without a server. This repository is public, so its runs cost no minutes; the settings stay
 private. [run.yml](.github/workflows/run.yml) fetches `bots.toml` and `companies.txt` from the private repository
 `HeminMaru/job-bots` with a read-only deploy key, and runs with `--public-log`, so the logs, which anyone can read,
-name no company or site (the notes are kept in the database's `last_run`). It needs three secrets here:
+name no company or site (the notes are kept in the database's `last_run`). Each job board has a bot of its own, in a GitHub job of its own, all
+at the same time (`--bot NAME`, one per job); `--bot upkeep` does what they share (deleting jobs past the age limit,
+checking which closed, following links to the employer). Bots of different boards may run side by side; the same bot
+never runs twice at once. It needs three secrets here:
 `DATABASE_URL`, `SERPAPI_KEY` and `SETTINGS_KEY` (the deploy key's private half).
 
 ## Google searches

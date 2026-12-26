@@ -117,7 +117,8 @@ DO $$ BEGIN
 END $$;
 """
 _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
-_LOCK = 7_205_914  # held during a run, so that two never work at once
+_LOCK = 7_205_914  # held by whoever changes what every run shares (the schema, companies, the run summary)
+_BOT_LOCKS = 7_205_916  # with a bot's number: held while that bot works, so that one bot never runs twice at once
 
 
 @dataclass(frozen=True)
@@ -154,18 +155,24 @@ class Store:
             self._mark_titles()
             self._merge_companies()
 
-    def alone(self) -> bool:
-        """Claim the database for one run. False if another run is at work. Ends when the store is closed."""
-        return self.db.execute("SELECT pg_try_advisory_lock(%s) AS mine", (_LOCK,)).fetchone()["mine"]
+    def claim(self, team: Iterable[str], every: Iterable[str]) -> set[str]:
+        """Those of the team's bots that no other run is working with, now claimed for this one. Bots of different
+        job boards can work side by side (one GitHub job each); the same bot never twice at once. A claim ends when
+        the store is closed. `every` is the list of all bots, which gives each its lock number."""
+        number = {name: n for n, name in enumerate(every)}
+        sql = "SELECT pg_try_advisory_lock(%s, %s) AS mine"
+        return {name for name in sorted(team) if self.db.execute(sql, (_BOT_LOCKS, number[name])).fetchone()["mine"]}
 
     def _mark_titles(self) -> None:
         """When the field changes, look again at every saved job, and read again the lists that depend on titles."""
         scope = self.scope
         wanted = [scope.titles, scope.exclude, scope.locations, scope.workday_searches, scope.workday_quick]
-        before = self.note("wanted")
-        if before == wanted:
+        if self.note("wanted") == wanted:
             return
         with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
+            if (before := self.note("wanted")) == wanted:
+                return
             changed = [(r["id"], not r["fits"]) for r in self.db.execute("SELECT id, title, fits FROM jobs") if scope.wants(r["title"]) != r["fits"]]
             for fits in (True, False):
                 self.db.execute("UPDATE jobs SET fits = %s WHERE id = ANY(%s)", (fits, [i for i, now in changed if now == fits]))
@@ -184,6 +191,9 @@ class Store:
         if self.note("companies") == rule:
             return
         with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
+            if self.note("companies") == rule:
+                return
             alike: dict[str, list[dict]] = defaultdict(list)
             for row in self.db.execute("SELECT id, name FROM companies ORDER BY id"):
                 alike[company_key(row["name"])].append(row)
@@ -207,8 +217,10 @@ class Store:
         known = {r["key"]: r for r in self.db.execute("SELECT id, name, key FROM companies WHERE key = ANY(%s)", (list(best),))}
         ids = {key: r["id"] for key, r in known.items()}
         if new := [key for key in best if key not in known]:
-            rows = self.db.execute("INSERT INTO companies (name, key) SELECT * FROM unnest(%s::text[], %s::text[]) RETURNING id, key", ([best[k] for k in new], new))
-            ids |= {r["key"]: r["id"] for r in rows}
+            # Another run may add the same company meanwhile: then its row is taken.
+            self.db.execute("INSERT INTO companies (name, key) SELECT * FROM unnest(%s::text[], %s::text[]) ORDER BY 2 ON CONFLICT (key) DO NOTHING",
+                            ([best[k] for k in new], new))
+            ids |= {r["key"]: r["id"] for r in self.db.execute("SELECT id, key FROM companies WHERE key = ANY(%s)", (new,))}
         for key, row in known.items():
             if neatness(best[key]) > neatness(row["name"]):
                 self.db.execute("UPDATE companies SET name = %s WHERE id = %s", (best[key], row["id"]))
@@ -225,6 +237,19 @@ class Store:
 
     def keep_note(self, name: str, value: object) -> None:
         self.db.execute("INSERT INTO notes VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = excluded.value", (name, Jsonb(value)))
+
+    def keep_run(self, bots: Iterable[str], summary: dict) -> None:
+        """Keep this run's summary, and make last_run (which the portal reads) the sum of the latest run of each set
+        of bots: the latest end, the problems of all, and the totals as they are now."""
+        with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))
+            self.keep_note("run " + " ".join(sorted(bots)), summary)
+            # Sets of bots that have not run for two days (a changed schedule) no longer count.
+            runs = [r["value"] for r in self.db.execute("SELECT value FROM notes WHERE name LIKE 'run %%'")
+                    if r["value"]["ended"] > time.time() - 2 * DAY]
+            self.keep_note("last_run", {
+                "began": max(r["began"] for r in runs), "ended": max(r["ended"] for r in runs),
+                "problems": list(dict.fromkeys(p for r in runs for p in r["problems"])), "places": summary["places"]})
 
     def forget_old(self) -> int:
         """Delete jobs past the age limit. Says how many. One without a date is past it once first seen that long ago."""
@@ -376,7 +401,7 @@ class Store:
                     SELECT i.job_url, i.title, i.company_id, i.location,
                            CASE WHEN i.posted = '' AND k.job_url IS NULL THEN %(since)s ELSE i.posted END AS posted, i.posted_at,
                            i.fits, i.apply_url, i.source, %(origin)s, i.detail_url, i.description, %(now)s::float8, i.seen
-                    FROM incoming i LEFT JOIN jobs k ON md5(k.job_url)::uuid = i.key WHERE NOT i.old) x
+                    FROM incoming i LEFT JOIN jobs k ON md5(k.job_url)::uuid = i.key WHERE NOT i.old ORDER BY i.key) x
                 WHERE posted = '' OR left(posted, 10) >= %(oldest)s
                 ON CONFLICT ((md5(job_url)::uuid)) DO UPDATE SET title = excluded.title, fits = excluded.fits,
                     company_id = CASE WHEN jobs.description IS NULL THEN excluded.company_id ELSE jobs.company_id END,
@@ -471,14 +496,17 @@ class Store:
     def digest(self, read: Callable[[str, str, str], dict], version: str) -> int:
         """Work out what each new description says, and all of them again when the rules have changed."""
         done = 0
-        while rows := self.db.execute(
-            """SELECT id, title, location, description FROM jobs WHERE fits AND closed IS NULL AND description != ''
-               AND reading_version IS DISTINCT FROM %s ORDER BY id LIMIT 200""", (version,)).fetchall():
-            found = [(json.dumps(read(r["title"], r["location"], r["description"])), r["id"]) for r in rows]
-            self.db.execute("UPDATE jobs SET reading = x.reading::jsonb, reading_version = %s FROM unnest(%s::text[], %s::bigint[]) x(reading, id) WHERE jobs.id = x.id",
-                            (version, [f for f, _ in found], [i for _, i in found]))
+        while True:
+            with self.db.transaction():  # rows another run is working out are left to it (SKIP LOCKED)
+                rows = self.db.execute(
+                    """SELECT id, title, location, description FROM jobs WHERE fits AND closed IS NULL AND description != ''
+                       AND reading_version IS DISTINCT FROM %s ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED""", (version,)).fetchall()
+                if not rows:
+                    return done
+                found = [(json.dumps(read(r["title"], r["location"], r["description"])), r["id"]) for r in rows]
+                self.db.execute("UPDATE jobs SET reading = x.reading::jsonb, reading_version = %s FROM unnest(%s::text[], %s::bigint[]) x(reading, id) WHERE jobs.id = x.id",
+                                (version, [f for f, _ in found], [i for _, i in found]))
             done += len(rows)
-        return done
 
     # Whether jobs are still open.
 

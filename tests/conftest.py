@@ -112,8 +112,9 @@ class Site:
             return db.execute(query).fetchall()
 
     def run(self):
-        """The titles in the field that are open, after a run of the company bot alone."""
-        assert cli.main(["--bot", "companies", "-c", str(self.out / "c.txt"), "--scope", str(self.out / "s.toml")]) == 0
+        """The titles in the field that are open, after a run of the company bot with the upkeep, as each scheduled
+        run has them."""
+        assert cli.main(["--bot", "companies", "--bot", "upkeep", "-c", str(self.out / "c.txt"), "--scope", str(self.out / "s.toml")]) == 0
         return [r["title"] for r in self.rows("SELECT title FROM jobs WHERE fits AND closed IS NULL ORDER BY title")]
 
 

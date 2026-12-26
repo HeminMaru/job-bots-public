@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psycopg
 
-from .bots import BOTS, place_of
+from .bots import EVERY, UPKEEP, place_of
 from .gather import Run
 from .reading import VERSION, read
 from .scope import Scope, load_scope
@@ -44,7 +44,7 @@ _WRAP_UP = 0.2  # of the time limit, kept for checking links and following them 
 
 
 def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float = 0, public_log: bool = False) -> int:
-    """One run. 0 if it went well, 1 if every site failed, 2 if another run is at work.
+    """One run of the team's bots. 0 if it went well, 1 if every site failed, 2 if other runs are at work with all of them.
     `within` seconds (0: no limit): reading stops in time to check links, follow them and save the summary.
     `public_log`: the notes, which name companies and sites, are only counted here (a public repository's logs can be
     read by anyone); they are kept in the database either way (the last_run view)."""
@@ -57,13 +57,17 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
     step("connecting to the database")
     store = Store(url, date.today(), scope)
     try:
-        if not store.alone():
-            print("another run is at work on this database", file=sys.stderr)
+        mine = store.claim(team, EVERY)
+        if busy := team - mine:
+            print(f"another run is at work with: {', '.join(sorted(busy))}", file=sys.stderr)
+        if not mine:
             return 2
+        team = mine
         begun = time.time()
-        step("removing old jobs")
-        if gone := store.forget_old():
-            print(f"{gone:,} jobs older than {scope.skip_days} days deleted")
+        if UPKEEP in team:
+            step("removing old jobs")
+            if gone := store.forget_old():
+                print(f"{gone:,} jobs older than {scope.skip_days} days deleted")
         digest = lambda: store.digest(read, VERSION)  # noqa: E731
         digest()
         work = Run(scope, lines, store, team, serpapi_key())
@@ -74,10 +78,11 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             work.start()
             work.crew.run(digest, SAVE_SECONDS)
             work.crew.deadline = end
-            step("checking links and following them to the employer")
-            work.check()
-            work.follow()
-            work.crew.run(digest, SAVE_SECONDS)
+            if UPKEEP in team:
+                step("checking links and following them to the employer")
+                work.check()
+                work.follow()
+                work.crew.run(digest, SAVE_SECONDS)
         finally:
             step("saving")
             work.finish()
@@ -90,7 +95,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         for source, counts in store.saved().items():
             place = totals.setdefault(place_of(source), [0, 0])
             place[0], place[1] = place[0] + counts[0], place[1] + counts[1]
-        store.keep_note("last_run", {"began": begun, "ended": time.time(), "problems": notes, "places": totals})
+        store.keep_run(team, {"began": begun, "ended": time.time(), "problems": notes, "places": totals})
         for place, (saved, fits) in sorted(totals.items()):
             print(f"{place:24} {saved:8,} saved {fits:6,} in the field")
         if public_log and notes:
@@ -108,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="jobbots", description=__doc__)
     parser.add_argument("--within", type=seconds, default=0, metavar="TIME", help="finish each run within this long, such as 50m; what is left waits for the next run")
     parser.add_argument("--every", type=seconds, metavar="TIME", help="keep running, and start again this long after each start, such as 2h")
-    parser.add_argument("--bot", action="append", choices=BOTS, metavar="NAME", help=f"run only this bot; repeat for several: {', '.join(BOTS)}")
+    parser.add_argument("--bot", action="append", choices=EVERY, metavar="NAME", help=f"run only this bot; repeat for several: {', '.join(EVERY)}")
     parser.add_argument("--public-log", action="store_true", help="name no company or site in the log, only count the notes (for a public repository)")
     parser.add_argument("--scope", type=Path, default=HERE / "bots.toml", help="what to look for (default: bots.toml)")
     parser.add_argument("-c", "--companies", type=Path, default=HERE / "companies.txt", help="company names and careers pages (default: companies.txt)")
@@ -119,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     scope = load_scope(args.scope)
     text = args.companies.read_text(encoding="utf-8") if args.companies.exists() else ""
     lines = [s for x in text.splitlines() if (s := x.strip()) and not s.startswith("#")]
-    team = set(args.bot or BOTS)
+    team = set(args.bot or EVERY)
     while True:
         begun = time.time()
         try:

@@ -41,6 +41,10 @@ PLACES = {
 FULL_BOARDS = ("greenhouse", "lever", "ashby", "workable")  # these show a company's whole list at once
 BOARD_BOTS = (*FULL_BOARDS, "smartrecruiters", "workday", "oracle")
 BOTS = tuple(dict.fromkeys((*BOARD_BOTS, *PORTALS, "google", "companies")))
+# Not a job board: deletes jobs past the age limit, opens the descriptions earlier runs could not, checks which jobs
+# closed and follows job-board links to the employer. One run at a time does it, whatever the bots beside it.
+UPKEEP = "upkeep"
+EVERY = (*BOTS, UPKEEP)  # what --bot may name; a run without --bot does all of it
 # How many requests at once each site gets, if not two, and how many seconds apart each of them is.
 AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1, "himalayas": 1, "jobicy": 1, "companies": 6}
 PAUSE = {"greenhouse": 0.25, "oracle": 0.25, "links": 0.5, "guesses": 1.5}

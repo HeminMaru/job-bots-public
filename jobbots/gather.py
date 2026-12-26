@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from . import search
 from .boards import Board, describe, find_boards, guess_boards, read_if_changed, rest_workday, workday_blocked
-from .bots import PLACES, Crew, read_lead
+from .bots import PLACES, UPKEEP, Crew, read_lead
 from .core import FetchError, Job, name_key
 from .links import GUID, employer_link, on_own_board, same_title
 from .pages import is_open, read_page, read_posting, sap_jobs
@@ -119,7 +119,8 @@ class Run:
 
     def start(self) -> None:
         """Set the team to work on whatever is due. Results may add more work."""
-        self._read_new()  # what an earlier run could not read
+        if UPKEEP in self.team:
+            self._read_new()  # what an earlier run could not read
         self._companies()
         if "google" in self.team and self.key and self.store.searches_since(0) < self.scope.google_per_day:
             self.crew.add("google", self._google, search.searches_left, self.key)

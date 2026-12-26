@@ -9,7 +9,7 @@ from conftest import visible
 
 from jobbots import boards, bots, cli, gather, pages, reading, search
 from jobbots.boards import Board
-from jobbots.bots import Crew, read_lead
+from jobbots.bots import EVERY, Crew, read_lead
 from jobbots.core import FetchError, Job
 from jobbots.gather import Run
 from jobbots.portals import Found, Lead
@@ -80,18 +80,45 @@ def test_closed_and_busy(site, clock):
     assert site.run() == ["Security Analyst"] and len(site.rows("SELECT 1 FROM jobs")) == 2
 
 
-def test_two_runs_never_work_at_once(site, url, capsys):
+def test_bots_of_different_boards_work_side_by_side_but_one_bot_never_twice(site, url, capsys):
     other = Store(url, date.today())
-    assert other.alone()
+    assert other.claim({"companies"}, EVERY) == {"companies"}
     site.add("1", "Security Analyst", 2)
-    assert cli.run(url, Scope(titles=["security"]), [], set()) == 2
+    scope = Scope(titles=["security"])
+    assert cli.run(url, scope, [], {"companies"}) == 2  # that bot is at work elsewhere
+    assert "another run is at work with: companies" in capsys.readouterr().err
+    assert cli.run(url, scope, [], {"lever", "companies"}) == 0  # the free one goes ahead alone
     other.close()
-    assert cli.run(url, Scope(titles=["security"]), [], set()) == 0
+    assert cli.run(url, scope, [], {"companies"}) == 0
 
 
-def test_the_address_of_the_database_is_never_shown(monkeypatch, capsys):
+def test_only_the_upkeep_deletes_old_jobs_and_checks_links(site, clock):
+    site.add("1", "Security Analyst", 2)
+    site.run()
+    clock.later(days=30)  # the job is past the age limit
+    args = ["-c", str(site.out / "c.txt"), "--scope", str(site.out / "s.toml")]
+    site.down = True  # so that the board's own list does not touch it
+    assert cli.main(["--bot", "lever", *args]) == 0
+    assert len(site.rows("SELECT 1 FROM jobs")) == 1
+    assert cli.main(["--bot", "upkeep", *args]) == 0
+    assert site.rows("SELECT 1 FROM jobs") == []
+
+
+def test_last_run_joins_the_latest_run_of_each_set_of_bots(site, url):
+    store = Store(url, date.today())
+    store.keep_run({"lever"}, {"began": 1, "ended": time.time() - 60, "problems": ["Lever: busy"], "places": {}})
+    store.keep_run({"nlx"}, {"began": 2, "ended": time.time(), "problems": ["Exchange: slow"], "places": {"x": [1, 0]}})
+    store.keep_run({"lever"}, {"began": 3, "ended": time.time() - 30, "problems": [], "places": {"x": [2, 0]}})
+    joined = site.rows("SELECT value FROM last_run")[0]["value"]
+    assert joined["problems"] == ["Exchange: slow"]  # Lever's newer run went well
+    assert joined["ended"] > time.time() - 5 and joined["places"] == {"x": [2, 0]}
+    store.close()
+
+
+def test_the_address_of_the_database_is_never_shown(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("DATABASE_URL", "postgresql://bots:hidden-word@127.0.0.1:1/x")
-    assert cli.main([]) == 1
+    (tmp_path / "s.toml").write_text('titles = ["security"]')  # the real one is in the private repository
+    assert cli.main(["--scope", str(tmp_path / "s.toml")]) == 1
     assert "hidden-word" not in "".join(capsys.readouterr())
 
 
