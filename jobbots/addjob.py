@@ -28,6 +28,7 @@ from .core import FetchError, company_key, posted_date, posted_moment, same_comp
 from .pages import _GONE, _open, _structured, readable
 from .scope import Scope, load_scope
 from .screen import plain
+from .store import SAVE_LOCK
 
 ROOT = Path(__file__).resolve().parent.parent
 # The job boards JobBot has tested, by their own domains (a look-alike such as greenhouse.io.example.com is not one).
@@ -143,6 +144,7 @@ def add(db: psycopg.Connection, sent: dict) -> dict:
     title = _tidy(facts["title"], 300) or title
     sent = {**sent, "location": facts["location"], "posted": facts["posted"]}
     with db.transaction():
+        db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))  # the bots' saves write companies and jobs too
         db.execute("INSERT INTO companies (name, key) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING", (company, key))
         cid = db.execute("SELECT id FROM companies WHERE key = %s", (key,)).fetchone()["id"]
         day, moment = posted_moment(_tidy(sent.get("posted"), 40), date.today())

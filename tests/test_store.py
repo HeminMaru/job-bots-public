@@ -392,3 +392,39 @@ def test_saves_of_bots_working_side_by_side_take_turns(opened, clock):
         assert not done.wait(1)  # the other waits its turn instead of writing alongside
     waiting.join(10)
     assert done.is_set() and titles(one) == ["Security Analyst"]
+
+
+def test_bots_recording_the_same_boards_take_turns(opened):
+    one, other = opened(), opened()
+    done = threading.Event()
+
+    def record():
+        other.add_leads([board("b"), board("a")])
+        done.set()
+
+    with one._writing():  # one bot is recording boards, or saving jobs
+        waiting = threading.Thread(target=record)
+        waiting.start()
+        assert not done.wait(1)  # the other waits its turn: two upserts over the same rows could each hold one the other needs
+    waiting.join(10)
+    assert done.is_set() and sorted(slugs(one)) == ["a", "b"]
+
+
+def test_a_bot_starting_does_not_wait_for_a_save_at_work(opened, url):
+    opened().close()
+    with psycopg.connect(url) as busy:  # a save at work holds the jobs table until it ends
+        busy.execute("LOCK TABLE jobs IN ROW EXCLUSIVE MODE")
+        started = threading.Event()
+        threading.Thread(target=lambda: (opened().close(), started.set()), daemon=True).start()
+        assert started.wait(5)  # the layout is there already, so the table is left alone
+
+
+def test_the_layout_is_made_again_only_when_the_code_changes_it(opened, monkeypatch):
+    store = opened()
+    made = lambda: store.db.execute("SELECT to_regclass('last_run') IS NOT NULL AS made").fetchone()["made"]  # noqa: E731
+    store.db.execute("DROP VIEW last_run")
+    opened()
+    assert not made()
+    monkeypatch.setattr("jobbots.store._SCHEMA_PRINT", "another")
+    opened()
+    assert made()

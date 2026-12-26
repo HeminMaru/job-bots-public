@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import inspect
 import json
@@ -126,13 +127,16 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'portal') THEN GRANT SELECT ON open_jobs, listed_jobs, last_run TO portal; END IF;
 END $$;
 """
+# Applied again only when this code changes it (see Store.__init__): its statements lock the jobs table hard even when
+# there is nothing to do, and would hold up, or deadlock with, the saves of bots already at work and the portal's reads.
+_SCHEMA_PRINT = hashlib.sha256(_SCHEMA.encode()).hexdigest()[:16]
 _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
 _LOCK = 7_205_914  # held by whoever changes what every run shares (the schema, companies, the run summary)
 UNREAD = 20_000  # descriptions asked for in one run, newest first; the rest wait for later runs
 _BOT_LOCKS = 7_205_916  # with a bot's number: held while that bot works, so that one bot never runs twice at once
 # Held by a write that touches many jobs, or companies and jobs, until it ends: such writes take turns, so two can
 # never wait on each other (a deadlock). Each lasts seconds; the bots' slow part, reading the sites, still runs side by side.
-_SAVE_LOCK = 7_205_917
+SAVE_LOCK = 7_205_917
 
 
 @dataclass(frozen=True)
@@ -166,7 +170,10 @@ class Store:
         self.db.execute("SET client_min_messages = warning")
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK + 1,))  # two may start at once
-            self.db.execute(_SCHEMA)
+            if self._applied() != _SCHEMA_PRINT:
+                self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))  # no save may be half done meanwhile
+                self.db.execute(_SCHEMA)
+                self.keep_note("schema", _SCHEMA_PRINT)
         self._too_old = {r["job_url"] for r in self.db.execute("SELECT job_url FROM too_old")}
         if scope:
             self._mark_titles()
@@ -182,9 +189,9 @@ class Store:
 
     @contextmanager
     def _writing(self) -> Iterator[None]:
-        """A transaction that waits its turn among the writes that touch many jobs (see _SAVE_LOCK)."""
+        """A transaction that waits its turn among the writes that touch many jobs (see SAVE_LOCK)."""
         with self.db.transaction():
-            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))
             yield
 
     def _mark_titles(self) -> None:
@@ -195,7 +202,7 @@ class Store:
             return
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
-            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))  # and the jobs change: wait for saves
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))  # and the jobs change: wait for saves
             if (before := self.note("wanted")) == wanted:
                 return
             changed = [(r["id"], not r["fits"]) for r in self.db.execute("SELECT id, title, fits FROM jobs") if scope.wants(r["title"]) != r["fits"]]
@@ -217,7 +224,7 @@ class Store:
             return
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
-            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))  # and the jobs change: wait for saves
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))  # and the jobs change: wait for saves
             if self.note("companies") == rule:
                 return
             alike: dict[str, list[dict]] = defaultdict(list)
@@ -255,6 +262,12 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    def _applied(self) -> object:
+        """The fingerprint of the layout that the database has, if any (see _SCHEMA_PRINT)."""
+        if self.db.execute("SELECT to_regclass('notes') IS NOT NULL AS made").fetchone()["made"]:
+            return self.note("schema")
+        return None
 
     def note(self, name: str, default: object = None) -> object:
         """Something remembered between runs."""
@@ -316,15 +329,18 @@ class Store:
                 one[x.origin] = x
         if not one:
             return
-        rows = [(x.origin, x.board.system, x.board.slug, x.board.host, _clean(x.company), x.interest, float(x.seen)) for x in one.values()]
-        self.db.execute(
-            """INSERT INTO boards (origin, system, slug, host, company, interest, seen)
-               SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::float8[])
-               ON CONFLICT (origin) DO UPDATE SET interest = greatest(boards.interest, excluded.interest), seen = greatest(boards.seen, excluded.seen),
-                   company = CASE WHEN boards.company = '' THEN excluded.company ELSE boards.company END
-               WHERE excluded.interest > boards.interest OR excluded.seen > boards.seen OR (boards.company = '' AND excluded.company != '')""",
-            [list(column) for column in zip(*rows, strict=True)],
-        )
+        # An upsert locks every row it meets, even one it leaves as it is: two bots' lists name many of the same boards,
+        # so each waits its turn and goes through them in the same order. Otherwise each may hold a row the other needs.
+        rows = sorted((x.origin, x.board.system, x.board.slug, x.board.host, _clean(x.company), x.interest, float(x.seen)) for x in one.values())
+        with self._writing():
+            self.db.execute(
+                """INSERT INTO boards (origin, system, slug, host, company, interest, seen)
+                   SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::float8[]) ORDER BY 1
+                   ON CONFLICT (origin) DO UPDATE SET interest = greatest(boards.interest, excluded.interest), seen = greatest(boards.seen, excluded.seen),
+                       company = CASE WHEN boards.company = '' THEN excluded.company ELSE boards.company END
+                   WHERE excluded.interest > boards.interest OR excluded.seen > boards.seen OR (boards.company = '' AND excluded.company != '')""",
+                [list(column) for column in zip(*rows, strict=True)],
+            )
 
     def leads(self, system: str) -> list[Lead]:
         """The boards of one system to read now: those with jobs in the field, then the most promising, then the longest unread."""
