@@ -39,10 +39,19 @@ def job(title="Engineer", company="Acme", url="https://a.co/1", source="lever", 
         ("https://acme.wd5.myworkdayjobs.com/en-US/Ext/job/x", Board("workday", "Ext", "acme.wd5.myworkdayjobs.com")),
         ("https://ab.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/7?x", Board("oracle", "CX_1", "ab.fa.us2.oraclecloud.com")),
         ("https://ab.fa.oraclecloud.com/hcmUI/CandidateExperience/sites/Jobs", Board("oracle", "Jobs", "ab.fa.oraclecloud.com")),
+        ("https://100percentgroup.bamboohr.com/careers/26", Board("bamboohr", "100percentgroup")),
+        ('href="https://acme.bamboohr.com/jobs/view.php?id=4"', Board("bamboohr", "acme")),
+        ("https://recruiting.paylocity.com/Recruiting/Jobs/All/03950a95-b278-4adf-9e56-296ee2c0058a/10000-Degrees",
+         Board("paylocity", "03950a95-b278-4adf-9e56-296ee2c0058a")),
     ],
 )
 def test_find_boards(text, board):
     assert find_boards(text) == [board]
+
+
+def test_links_that_name_no_board():
+    # BambooHR's own careers page, and a Paylocity posting, whose link does not say whose board it is on.
+    assert find_boards("https://www.bamboohr.com/careers/ https://recruiting.paylocity.com/recruiting/Jobs/Details/4348721") == []
 
 
 def test_matching():
@@ -117,12 +126,50 @@ def test_web_requests(monkeypatch):
     ("workable", {"name": "Acme Inc", "jobs": [{"title": "Analyst", "application_url": "https://w/apply", "url": "https://w", "city": "Austin",
                                                 "state": "Texas", "country": "United States", "published_on": "2026-12-01", "description": "Hi"}]},
      ("Analyst", "Acme Inc", "Austin, Texas, United States", "https://w/apply", "2026-12-01", "Hi")),
+    ("bamboohr", {"meta": {"totalCount": 1}, "result": [{"id": "26", "jobOpeningName": "Analyst ", "location": {"city": None, "state": None},
+                  "atsLocation": {"country": "United States", "state": "Texas", "province": None, "city": "Austin"}, "isRemote": True}]},
+     ("Analyst", "acme", "Austin, Texas, United States, Remote", "https://acme.bamboohr.com/careers/26", "", "")),
 ])
 def test_company_boards(monkeypatch, system, answer, expected):
     monkeypatch.setattr(boards, "fetch_if_changed", lambda url, tag: (json.dumps(answer), "v1"))
     (found,), tag = boards.read_if_changed(Board(system, "acme"), "")
     assert (found.title, found.company, found.location, found.apply_url, found.posted, found.text) == expected
     assert (found.source, tag) == (system, "v1")
+
+
+def test_bamboohr_postings_are_dated_by_their_details(monkeypatch):
+    listing = {"result": [{"id": "26", "jobOpeningName": "Analyst", "location": {"city": "Austin", "state": "TX"}, "atsLocation": {}}]}
+    monkeypatch.setattr(boards, "fetch_if_changed", lambda url, tag: (json.dumps(listing), ""))
+    (found,), _ = boards.read_if_changed(Board("bamboohr", "acme"), "")
+    assert (found.posted, found.detail_url, found.location) == ("", "https://acme.bamboohr.com/careers/26/detail", "Austin, TX")
+    detail = {"result": {"jobOpening": {"datePosted": "2026-12-01", "description": "<p>NIST</p>", "compensation": "$90k"}}}
+    monkeypatch.setattr(boards, "fetch_json", lambda url: detail)
+    assert "NIST" in boards.describe(found) and found.posted == "2026-12-01"
+
+
+def test_a_paylocity_board_is_read_from_the_data_its_page_holds(monkeypatch):
+    jobs = [{"JobId": 7, "JobTitle": "Security Analyst", "LocationName": "HQ", "PublishedDate": "2026-12-17T11:06:25-06:00",
+             "JobLocation": {"City": None, "State": "CA", "Country": "USA"}, "IsRemote": False, "IsInternal": False},
+            {"JobId": 8, "JobTitle": "For staff only", "IsInternal": True}]
+    page = f'<script>\n    window.pageData = {json.dumps({"ModuleTitle": "10,000 Degrees", "Jobs": jobs})};\n  </script>'
+    asked = []
+    monkeypatch.setattr(boards, "fetch_if_changed", lambda url, tag: asked.append(url) or (page, ""))
+    (found,), _ = boards.read_if_changed(Board("paylocity", "abc-1"), "")
+    assert asked == ["https://recruiting.paylocity.com/recruiting/jobs/All/abc-1"]
+    assert (found.title, found.company, found.location, found.job_url, found.posted, found.source) == (
+        "Security Analyst", "10,000 Degrees", "HQ, CA, United States", "https://recruiting.paylocity.com/recruiting/Jobs/Details/7",
+        "2026-12-17T11:06:25-06:00", "paylocity")
+    monkeypatch.setattr(boards, "fetch_if_changed", lambda url, tag: ("<p>Sorry, something went wrong</p>", ""))
+    with pytest.raises(FetchError, match="no job list"):
+        boards.read_if_changed(Board("paylocity", "abc-1"), "")
+
+
+def test_a_smartrecruiters_board_is_asked_for_its_us_jobs(monkeypatch):
+    # The search gives only the newest 100 jobs, which at a large company may all be abroad.
+    asked = []
+    monkeypatch.setattr(boards, "fetch_json", lambda url: asked.append(url) or {"content": []})
+    assert boards.read_board(Board("smartrecruiters", "Acme"), [], [], []) == []
+    assert "company=Acme" in asked[0] and "keyword=%22United+States%22" in asked[0]
 
 
 def test_a_board_that_changed_its_answers_says_so(monkeypatch):

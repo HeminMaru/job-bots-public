@@ -360,6 +360,22 @@ class Store:
         )
         return [Lead(Board(system, r["slug"], r["host"]), r["company"], r["interest"], r["seen"], r["tag"] or "", r["at"] or 0) for r in rows]
 
+    def boards_by_company(self, systems: Iterable[str]) -> dict[tuple[str, str], Board]:
+        """The known boards of these systems, by system and the key of their company's name."""
+        rows = self.db.execute("SELECT system, slug, host, company FROM boards WHERE system = ANY(%s) AND company != ''", (list(systems),))
+        return {(r["system"], name_key(r["company"])): Board(r["system"], r["slug"], r["host"]) for r in rows}
+
+    def one_job_each(self, source: str) -> list[Job]:
+        """An open job of each company that has some from this source, those with jobs in the field first. Which of
+        a company's jobs is chance, so that one whose page does not help is not the one tried every time."""
+        return self._jobs("""jobs.id IN (SELECT DISTINCT ON (company_id) id FROM jobs WHERE source = %s AND closed IS NULL
+                                          ORDER BY company_id, fits DESC, random())
+                             ORDER BY fits DESC, random()""", source, every=True)
+
+    def size(self) -> int:
+        """How many bytes the database takes up."""
+        return self.db.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"]
+
     def companies(self) -> set[str]:
         """Names of the companies whose boards are known."""
         return {name_key(x) for row in self.db.execute("SELECT slug, company FROM boards") for x in row.values()}

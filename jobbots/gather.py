@@ -17,12 +17,14 @@ from .core import FetchError, Job, name_key
 from .links import GUID, employer_link, on_own_board, same_title
 from .pages import is_open, read_page, read_posting, sap_jobs
 from .portals import (
+    BY_COMPANY,
     DAY,
     LISTS,
     PORTALS,
     Ask,
     Found,
     Lead,
+    nearby_searches,
     nlx_open,
     oldest_moment,
     portal_searches,
@@ -37,8 +39,18 @@ _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of
 _WORKDAY_SECONDS = 10 * 60  # spent on newly found Workday sites in each session
 _WORKDAY_EVERY = 5 * HOUR  # between such sessions
 _WORKDAY_REST = 6 * HOUR  # how long to leave Workday alone after it has refused us
-_READ_ALL = ("greenhouse", "lever", "ashby", "oracle")  # every known board on these is read in turn
-_MOST = {"greenhouse": 700}  # boards read in one run where the site limits its readers
+# Every known board on these is read in turn, whatever its jobs: the bots collect the whole job market.
+_READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bamboohr", "paylocity", "oracle")
+# Boards read in one run where the site limits its readers. GitHub skips many timed runs, so each run that happens
+# reads more; what the reading deadline cuts off waits for the next run.
+_MOST = {"greenhouse": 2000}
+_FIND_BOARDS = 300  # postings opened in one run to learn their company's board, where job links do not say (BY_COMPANY)
+# Neon's free plan holds half a gigabyte. Past this, the searches for jobs outside the field stop, so that there
+# is always room for the jobs in it.
+ROOM = 400 * 1024 * 1024
+# How far back the searches for jobs outside the field go. The exchange has some 350 such jobs a day: going back to
+# the age limit would take longer than a run, and the newest are those worth having.
+_NEARBY_DAYS = 3
 _CHECKS = 600  # links opened in one run; the longest unchecked come first
 _FOLLOWS = 800  # job-board links followed to the employer in one run; the newest jobs first
 _FOLLOWED = ("nlx",)  # job boards whose links lead on to the employer's own page; see links.py
@@ -79,6 +91,16 @@ def boards_of(name: str) -> list[Lead]:
     return found
 
 
+def board_of_posting(job: Job) -> list[Lead]:
+    """The board that a posting's page links to, for a system whose job links do not say whose board they are on."""
+    try:
+        boards = read_page(job.job_url, follow=False)[0]
+    except FetchError:
+        return []  # most likely the job has closed; another of the company's jobs is tried next run
+    # The list that showed the job covered the board then, so it need not be read before that list goes quiet.
+    return [Lead(b, job.company, seen=job.seen or 0) for b in boards if b.system == job.source]
+
+
 def read_description(job: Job) -> FetchError | None:
     """Fill in the job's description, or say what went wrong."""
     try:
@@ -106,6 +128,8 @@ class Run:
         self.crew = Crew()
         self.oldest = oldest_moment(scope.skip_days)
         self.direct = store.boards_read()
+        self.named = store.boards_by_company(BY_COMPANY)
+        self.nearby = set(nearby_searches(scope))  # the exchange's searches for jobs outside the field
         self._lists = 0  # still being read
         self._opened: set[str] = set()
         self._noted: set[str] = set()
@@ -124,12 +148,22 @@ class Run:
         self._companies()
         if "google" in self.team and self.key and self.store.searches_since(0) < self.scope.google_per_day:
             self.crew.add("google", self._google, search.searches_left, self.key)
+        crowded = self._no_room()
         for name in PORTALS:
             if name in self.team:
                 for part in PORTALS[name].parts(self.scope):
-                    self._portal(name, part)
+                    if part not in crowded:
+                        self._portal(name, part)
         if not self._lists:
             self._boards()
+
+    def _no_room(self) -> set[str]:
+        """The searches for jobs outside the field, if the database is nearly full: those in it come first."""
+        size = self.store.size() if self.nearby and "nlx" in self.team else 0
+        if size < ROOM:
+            return set()
+        self.crew.notes.append(f"{PLACES['nlx']}: the database is nearly full ({size // 2**20} MB), so jobs outside the field are not searched for")
+        return self.nearby
 
     def finish(self) -> None:
         self.crew.stop()
@@ -154,9 +188,11 @@ class Run:
             return
         back = now - last.back_at > portal.full_days * DAY
         since = self.oldest if back else max(self.oldest, last.at - _OVERLAP)
+        if part in self.nearby:
+            since = max(since, now - _NEARBY_DAYS * DAY)
         self._lists += name in LISTS
         self.crew.add(name, partial(self._portal_read, name, origin, back), read_portal, name, part,
-                      Ask(self.scope, since, last.tag, self.direct))
+                      Ask(self.scope, since, last.tag, self.direct, self.named))
 
     def _portal_read(self, name: str, origin: str, back: bool, found: Found) -> None:
         self._note(name, found.note)
@@ -184,10 +220,6 @@ class Run:
                 self.crew.add("companies", partial(self._site_read, line), read_site, line, portal_searches(self.scope),
                               " ".join(self.scope.locations[:1]), since)
         self.store.add_leads(self._listed)
-        for lead in self._listed:
-            # The portals' own searches cover the other companies on these.
-            if lead.board.system in ("workable", "smartrecruiters") and self._wanted(lead) and self._due(lead.origin):
-                self._board(lead)
 
     def _wanted(self, lead: Lead) -> bool:
         return lead.board.system in self.team or ("companies" in self.team and lead in self._listed)
@@ -214,6 +246,9 @@ class Run:
             due = [x for x in self.store.leads(system) if system in self.team or ("companies" in self.team and x.origin in listed)]
             for lead in due[: _MOST.get(system)]:
                 self._board(lead)
+        for system in BY_COMPANY:
+            if system in self.team:
+                self._find_boards(system)
         if workday_blocked():
             return
         mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin)]
@@ -225,6 +260,13 @@ class Run:
             self._deadline = time.monotonic() + _WORKDAY_SECONDS
             self.store.save("bot workday", Found([]))
         self._next_site()
+
+    def _find_boards(self, system: str) -> None:
+        """Open a posting of each company whose board on this system is not known yet: its page links to the board."""
+        known = self.store.boards_by_company([system])
+        todo = [j for j in self.store.one_job_each(system) if (system, name_key(j.company)) not in known]
+        for job in todo[:_FIND_BOARDS]:
+            self.crew.add(system, self.store.add_leads, board_of_posting, job)
 
     def _next_site(self) -> None:
         """One Workday site after the other. Postings found meanwhile are read in between."""
@@ -268,8 +310,8 @@ class Run:
     def _read_new(self, origin: str = "") -> None:
         """Open the postings that have a fitting title, place and date, to see what they ask for."""
         for job in self.store.unread(origin):
-            # A careers page may not say when a job was posted, while the posting itself does.
-            undated = not job.posted and job.source == "careers page"
+            # A careers page or BambooHR's list may not say when a job was posted, while the posting itself does.
+            undated = not job.posted and job.source in ("careers page", "bamboohr")
             if job.job_url in self._opened or (age_problem(job, self.scope) and not undated) or not place_fits(job, self.scope):
                 continue
             self._opened.add(job.job_url)

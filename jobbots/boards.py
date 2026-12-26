@@ -72,6 +72,9 @@ _PATTERNS = [
     ("ashby", r"api\.ashbyhq\.com/posting-api/job-board/([\w.%-]+)"),
     ("smartrecruiters", r"(?:jobs|careers)\.smartrecruiters\.com/(?!oneclick-ui\b)([\w-]+)"),
     ("workable", r"apply\.workable\.com/(?!api\b|j/|assets\b)([\w-]+)"),
+    ("bamboohr", r"(?<![\w-])(?!www\.)([\w-]+)\.bamboohr\.com/(?:careers|jobs)\b"),
+    # Paylocity's job links do not say whose board a job is on, but each posting's page links to the board.
+    ("paylocity", r"(?i)recruiting\.paylocity\.com/recruiting/jobs/all/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"),
 ]
 _WORKDAY = re.compile(
     r"([\w-]+\.wd\d+\.myworkdayjobs\.com)/(?:[a-z]{2}-[A-Z]{2}/)?(?!wday\b)([\w-]+)"
@@ -184,6 +187,41 @@ def _workable(board: Board, data: dict) -> list[Job]:
         )
         for j in data["jobs"]
     ]
+
+
+def _bamboohr(board: Board, data: dict) -> list[Job]:
+    """BambooHR's list gives no dates: a posting's details do (see _description)."""
+    jobs = []
+    for j in data["result"]:
+        told, where = j.get("location") or {}, j.get("atsLocation") or {}
+        url = f"https://{board.slug}.bamboohr.com/careers/{j['id']}"
+        place = _place(where.get("city") or told.get("city"), where.get("state") or where.get("province") or told.get("state"),
+                       where.get("country"), "Remote" if j.get("isRemote") else "")
+        jobs.append(Job(j["jobOpeningName"].strip(), board.slug, place, url, url, "bamboohr", detail_url=f"{url}/detail"))
+    return jobs
+
+
+def _paylocity(board: Board, data: dict) -> list[Job]:
+    jobs = []
+    for j in data["Jobs"]:
+        if j.get("IsInternal"):
+            continue  # for the company's own staff
+        where = j.get("JobLocation") or {}
+        country = "United States" if where.get("Country") in ("USA", "US") else where.get("Country")
+        place = _place(where.get("City") or j.get("LocationName"), where.get("State"), country, "Remote" if j.get("IsRemote") else "")
+        url = f"https://recruiting.paylocity.com/recruiting/Jobs/Details/{j['JobId']}"  # as the open data has it
+        jobs.append(Job(j["JobTitle"], data.get("ModuleTitle") or board.slug, place, url, url, "paylocity", j.get("PublishedDate") or ""))
+    return jobs
+
+
+_PAGE_DATA = re.compile(r"window\.pageData\s*=\s*(\{.*?\});\s*</script>", re.S)
+
+
+def _page_data(text: str, url: str) -> dict:
+    """What a page hands its own script, where a site puts its job list there instead of offering it as JSON."""
+    if found := _PAGE_DATA.search(text):
+        return read_json(found[1], url)
+    raise FetchError(f"{url.split('/')[2]}: no job list in the page")
 
 
 def smartrecruiters_jobs(**wanted: object) -> list[Job]:
@@ -328,6 +366,8 @@ _PAGES = {
     "lever": ("https://api.lever.co/v0/postings/{}?mode=json", _lever),
     "ashby": ("https://api.ashbyhq.com/posting-api/job-board/{}", _ashby),
     "workable": ("https://apply.workable.com/api/v1/widget/accounts/{}?details=true", _workable),
+    "bamboohr": ("https://{}.bamboohr.com/careers/list", _bamboohr),
+    "paylocity": ("https://recruiting.paylocity.com/recruiting/jobs/All/{}", _paylocity),
 }
 
 
@@ -339,7 +379,7 @@ def read_if_changed(board: Board, tag: str) -> tuple[list[Job] | None, str]:
     if text is None:
         return None, tag
     try:
-        return parse(board, read_json(text, url)), tag
+        return parse(board, _page_data(text, url) if board.system == "paylocity" else read_json(text, url)), tag
     except (KeyError, TypeError, AttributeError) as error:
         raise FetchError(f"{board.system}/{board.slug}: unexpected answer ({error!r})") from None
 
@@ -353,7 +393,8 @@ def read_board(
     try:
         if board.system == "workday":
             return _workday(board, queries, places, notes, broad or [])
-        return smartrecruiters_jobs(company=board.slug)
+        # Only the newest 100 jobs come back, so a large company is asked for those in the United States.
+        return smartrecruiters_jobs(company=board.slug, keyword='"United States"')
     except (KeyError, TypeError, AttributeError) as error:
         raise FetchError(f"{board.system}/{board.slug}: unexpected answer ({error!r})") from None
 

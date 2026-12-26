@@ -7,8 +7,8 @@ import pytest
 
 from jobbots import core, portals
 from jobbots.boards import Board
-from jobbots.core import FetchError
-from jobbots.portals import DAY, NEW_GRAD_LISTS, Ask, Lead, exchange_searches, read_portal
+from jobbots.core import FetchError, name_key
+from jobbots.portals import DAY, NEW_GRAD_LISTS, Ask, Lead, exchange_searches, nearby_searches, read_portal
 from jobbots.scope import Scope
 
 SECURITY = Scope(titles=["security"], exclude=["senior"])
@@ -81,6 +81,17 @@ def test_exchange_searches_cover_every_title_and_stay_short():
     assert "cyber" in searches[0] and "(security AND (analyst OR engineer))" in searches[0] and "third AND party" in searches[0]
     assert "title:(audit)" in searches[-1] and "ITGC" in searches[-1]  # it does not know the word IT
     assert all("NOT title:(senior OR sr)" in s for s in searches)
+
+
+def test_the_exchange_is_also_searched_for_the_fields_next_to_the_scope():
+    profile = Scope(titles=["cyber"], exclude=["senior"], nearby_titles=["Software Engineer", "data analyst", "IT support", "DevOps"])
+    searches = exchange_searches(profile)
+    assert searches[0] == "title:(cyber) NOT title:(senior)"
+    # The exchange does not know the word IT: "support" alone would bring every kind of support job.
+    assert searches[-1] == 'title:("software engineer" OR "data analyst" OR devops)'
+    assert nearby_searches(profile) == searches[-1:]
+    many = nearby_searches(Scope(nearby_titles=[f"kind of work {n}" for n in range(40)]))
+    assert len(many) > 1 and all(len(s) <= 300 for s in many)
 
 
 def test_which_exchange_jobs_are_still_listed(answers):
@@ -184,6 +195,28 @@ def test_open_data_gives_recent_us_jobs_and_the_boards_worth_reading(answers):
     assert found.jobs[1].title == "IT Security Analyst II"
     assert found.jobs[1].seen == pytest.approx(time.time(), abs=5)
     assert {(x.board.slug, x.interest) for x in found.leads} == {("acme", 1), ("diner", 0), ("read", 0)}
+
+
+def test_open_data_finds_bamboohr_boards_by_their_links_and_others_by_company(answers):
+    def row(ats, company, title, url):
+        return {"ats": ats, "company": company, "title": title, "location": "Austin, TX", "url": url, "updated_at": moment(1),
+                "first_seen": moment(1), "scraped_at": moment(0)}
+
+    rows = [
+        row("BambooHR", "acme", "Security Analyst", "https://acme.bamboohr.com/careers/1"),
+        row("BambooHR", "diner", "Chef", "https://diner.bamboohr.com/careers/2"),
+        row("Paylocity", "10,000 Degrees", "Security Analyst", "https://recruiting.paylocity.com/recruiting/Jobs/Details/3"),
+        row("Paylocity", "Globex", "Chef", "https://recruiting.paylocity.com/recruiting/Jobs/Details/4"),  # its board is not known yet
+        row("Workable", "Saalex", "Chef", "https://apply.workable.com/j/AB12"),
+    ]
+    answers(lambda url: {"chunks": ["1.gz"]} if url.endswith(".json") else gzip.compress(json.dumps(rows).encode()))
+    named = {("paylocity", name_key("10,000 Degrees")): Board("paylocity", "g1"), ("workable", name_key("Saalex")): Board("workable", "saalex")}
+    found = read_portal("opendata", "", ask(direct=frozenset({Lead(Board("workable", "saalex")).origin}), named=named))
+    # Boards with a fitting job, and those read before, are read directly instead.
+    assert [j.job_url.rsplit("/", 1)[-1] for j in found.jobs] == ["2", "4"]
+    assert found.jobs[0].detail_url == "https://diner.bamboohr.com/careers/2/detail"
+    assert {(x.board.system, x.board.slug, x.interest) for x in found.leads} == {
+        ("bamboohr", "acme", 1), ("bamboohr", "diner", 0), ("paylocity", "g1", 1), ("workable", "saalex", 0)}
 
 
 def test_a_portal_that_changed_its_answers_stops_nothing(answers):

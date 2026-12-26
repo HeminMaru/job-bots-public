@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -29,6 +29,7 @@ from .core import (
     fetch_bytes,
     fetch_if_changed,
     fetch_json,
+    name_key,
     read_json,
     words,
 )
@@ -76,6 +77,8 @@ class Ask:
     since: float  # jobs posted before this moment are too old, or were read last time
     tag: str = ""  # of the list as it was last time
     direct: frozenset[str] = frozenset()  # boards that are read directly
+    # Boards that job links do not name (see BY_COMPANY), by system and the key of their company's name.
+    named: Mapping[tuple[str, str], Board] = field(default_factory=dict)
 
     @property
     def since_day(self) -> str:
@@ -129,7 +132,15 @@ def exchange_searches(scope: Scope) -> list[str]:
     skip = next(iter(_fill([w for w in scope.exclude if len(words(w)) == 1], 150)), "")
     without = f" NOT title:({skip})" if skip else ""
     searches = [f"title:({part}){without}" for part in _fill(clauses, _LONGEST)]
-    return searches + [f"title:({part}) {_ABOUT_IT}{without}" for part in _fill(vague, _LONGEST)]
+    return searches + [f"title:({part}) {_ABOUT_IT}{without}" for part in _fill(vague, _LONGEST)] + nearby_searches(scope)
+
+
+def nearby_searches(scope: Scope) -> list[str]:
+    """Searches for the titles of the fields next to the scope's, so that jobs a little outside it are collected too.
+    Titles with the word IT are left out: without it, "IT support" would bring every kind of support job."""
+    phrases = [words(title) for title in scope.nearby_titles]
+    quoted = [" ".join(p) if len(p) == 1 else f'"{" ".join(p)}"' for p in phrases if p and "it" not in p]
+    return [f"title:({part})" for part in _fill(dict.fromkeys(quoted), _LONGEST)]
 
 
 def _fill(items: Iterable[str], longest: int) -> list[str]:
@@ -372,7 +383,13 @@ def newgrad(address: str, ask: Ask) -> Found:
 # Every open job on 23,000 company sites, collected daily by an open project:
 # https://github.com/Riley-Dorrington/job-board-aggregator
 _OPEN_DATA = "https://riley-dorrington.github.io/job-board-data/data/chunks/"
-_READ_DIRECTLY = ("greenhouse", "lever", "ashby")  # these give dates and descriptions when asked themselves
+_SLUGGED = ("greenhouse", "lever", "ashby")  # the open data names these companies by their board's address
+# Job links on these do not name the board, so the open data's rows are matched to known boards by company.
+# The bots learn the boards from the postings' pages (see gather.board_of_posting).
+BY_COMPANY = ("workable", "paylocity")
+# These tell more when asked themselves: dates, descriptions or which jobs have closed. On boards that are read
+# directly, the open data's copies of their jobs are left out, so that two lists do not keep taking the jobs in turn.
+_READ_DIRECTLY = (*_SLUGGED, *BY_COMPANY, "bamboohr")
 
 
 # The list takes iCIMS titles from the links, which have no capital letters.
@@ -381,11 +398,14 @@ _CAPITALS = re.compile(
     r"siem|sme|soc|sox|sql|ts|vp|xdr)\b", re.I)
 
 
-def _open_board(row: dict) -> Board | None:
+def _open_board(row: dict, named: Mapping[tuple[str, str], Board]) -> Board | None:
+    """The company board that a row comes from, where its link or its company's name tells."""
     system = row["ats"].lower()
-    if system in _READ_DIRECTLY:
+    if system in _SLUGGED:
         return Board(system, row["company"])
-    return next(iter(find_boards(row["url"])), None) if system == "workday" else None
+    if system in BY_COMPANY:
+        return named.get((system, name_key(row["company"])))
+    return next(iter(find_boards(row["url"])), None) if system in ("workday", "bamboohr") else None
 
 
 def opendata(_: str, ask: Ask) -> Found:
@@ -407,7 +427,7 @@ def opendata(_: str, ask: Ask) -> Found:
             # The site's own date can be that of the last edit, but a job is at least as old as its first sighting.
             day = min(x[:10] for x in (row.get("updated_at"), row["first_seen"]) if x)
             here = in_us(place) is not False
-            board = _open_board(row) if here else None
+            board = _open_board(row, ask.named) if here else None
             if board:
                 covered[board] = max(covered.get(board, ""), row["scraped_at"])
             # Workday gives no date for jobs over 30 days old.
@@ -436,7 +456,7 @@ def boardlists(_: str, ask: Ask) -> Found:
     """Boards that the open data lacks. Few of them have U.S. security jobs, so they are read less often."""
     leads = [
         Lead(Board(system, slug))
-        for system in _READ_DIRECTLY
+        for system in _SLUGGED
         for slug in fetch(_BOARD_LISTS.format(system)).split()
         if re.fullmatch(r"[\w.%-]+", slug)
     ]

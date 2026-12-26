@@ -21,6 +21,9 @@ class Scope:
     google_titles: list[str] = field(default_factory=list)
     google_per_day: int = 7
     google_when: str = ""  # added to each search, such as "in the last 3 days"
+    # Titles of the fields next to this one. The National Labor Exchange is searched for them too, so that more of its
+    # jobs are collected; they do not make a job fit (see `wants`).
+    nearby_titles: list[str] = field(default_factory=list)
 
     def covers(self, location: str) -> bool:
         """Whether a job there is collected. One that does not clearly say where it is gets the benefit of the doubt."""

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false  # one board's trouble stops no other
       matrix:
-        bot: [greenhouse, lever, ashby, workable, smartrecruiters, workday, oracle, opendata, boardlists, newgrad,
+        bot: [greenhouse, lever, ashby, workable, smartrecruiters, bamboohr, paylocity, workday, oracle, opendata, boardlists, newgrad,
               nlx, isaca, amazon, jazzhr, himalayas, jobicy, google, companies, upkeep]
     steps:
       - uses: actions/checkout@v4

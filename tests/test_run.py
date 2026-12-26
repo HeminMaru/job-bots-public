@@ -10,7 +10,7 @@ from conftest import visible
 from jobbots import boards, bots, cli, gather, pages, reading, search
 from jobbots.boards import Board
 from jobbots.bots import EVERY, Crew, read_lead
-from jobbots.core import FetchError, Job
+from jobbots.core import FetchError, Job, name_key
 from jobbots.gather import Run
 from jobbots.portals import Found, Lead
 from jobbots.scope import Scope
@@ -204,6 +204,77 @@ def test_a_careers_page_without_dates_is_dated_by_its_postings(url, monkeypatch,
         run.finish()
     assert [a[:3] for a in asked] == [(page, ["cyber"], "United States")]  # once a day is enough
     assert {(j.title[-1], j.posted, j.description) for j in visible(store)} == {("1", clock.ago(1), "NIST"), ("2", clock.ago(2), "NIST"), ("3", "", None)}
+
+
+def run_once(store, scope, team):
+    run = Run(scope, [], store, team, "")
+    run.start()
+    run.crew.run(lambda: None, 60)
+    run.finish()
+    return run
+
+
+def test_every_known_board_of_each_system_is_read_in_turn(url, monkeypatch, clock):
+    read = []
+    monkeypatch.setattr(gather, "read_lead", lambda lead, *_: read.append(lead.board.system) or Found([], full=True))
+    scope = Scope(titles=["security"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    systems = ("workable", "smartrecruiters", "bamboohr", "paylocity")
+    store.add_leads([Lead(Board(system, "acme")) for system in systems])  # none of them in the companies file
+    run_once(store, scope, set(systems))
+    assert sorted(read) == sorted(systems)
+
+
+def test_bamboohr_jobs_are_dated_by_their_postings(url, monkeypatch, clock):
+    def posting(n):
+        link = f"https://acme.bamboohr.com/careers/{n}"
+        return Job(f"Security Analyst {n}", "acme", "Austin, TX", link, link, "bamboohr", detail_url=f"{link}/detail")
+
+    def describe(job):
+        job.posted = clock.ago(int(job.title.split()[-1]))
+        return "NIST"
+
+    monkeypatch.setattr(bots, "read_if_changed", lambda board, tag: ([posting(1), posting(40)], ""))  # the list gives no dates
+    monkeypatch.setattr(gather, "describe", describe)
+    scope = Scope(titles=["security"], locations=["United States"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    store.add_leads([Lead(Board("bamboohr", "acme"), interest=1)])
+    run_once(store, scope, {"bamboohr"})
+    assert [(j.title, j.posted) for j in visible(store)] == [("Security Analyst 1", clock.ago(1))]  # the other is past the age limit
+    too_old = [r["job_url"] for r in store.db.execute("SELECT job_url FROM too_old")]
+    assert too_old == ["https://acme.bamboohr.com/careers/40"]  # so that its posting is not opened again
+
+
+def test_a_posting_shows_the_board_its_link_does_not_name(url, monkeypatch, clock):
+    scope = Scope(titles=["security"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    link = "https://recruiting.paylocity.com/recruiting/Jobs/Details/3"
+    store.save("bot opendata", Found([Job("Security Analyst", "10,000 Degrees", "Austin, TX", link, link, "paylocity", clock.ago(1),
+                                          seen=time.time() - 3600)]))
+    opened, read = [], []
+    monkeypatch.setattr(gather, "read_page", lambda url, follow: opened.append(url) or ([Board("paylocity", "g1")], []))
+    monkeypatch.setattr(gather, "read_lead", lambda lead, *_: read.append(lead.board.slug) or Found([]))
+    for _ in range(2):
+        run_once(store, scope, {"paylocity"})
+    assert opened == [link]  # once known, the board is not looked for again
+    assert store.boards_by_company(["paylocity"]) == {("paylocity", name_key("10,000 Degrees")): Board("paylocity", "g1")}
+    assert read == []  # the open data showed its jobs an hour ago, which is as good as reading it
+
+
+def test_jobs_outside_the_field_wait_while_the_database_is_nearly_full(url, monkeypatch, clock):
+    asked, back = [], {}
+    monkeypatch.setattr(gather, "read_portal", lambda name, part, ask: asked.append(part) or back.update({part: ask.since}) or Found([]))
+    scope = Scope(titles=["cyber"], nearby_titles=["software engineer"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    assert 0 < store.size() < gather.ROOM
+    assert run_once(store, scope, {"nlx"}).crew.notes == []
+    assert asked == ["title:(cyber)", 'title:("software engineer")']
+    # The field's own search goes back to the age limit, the other only a few days.
+    assert back["title:(cyber)"] < time.time() - 20 * 86_400 < time.time() - 4 * 86_400 < back['title:("software engineer")']
+    clock.later(hours=2)
+    monkeypatch.setattr(Store, "size", lambda self: gather.ROOM + 1)
+    run = run_once(store, scope, {"nlx"})
+    assert asked[2:] == ["title:(cyber)"] and "nearly full" in run.crew.notes[0]
 
 
 # Runs with Google.
