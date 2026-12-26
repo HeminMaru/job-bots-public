@@ -36,6 +36,7 @@ from .places import in_us
 from .scope import Scope
 
 DAY = 86_400
+_FRESH_DAYS = 3  # the open data's rows collected longer ago are left out: it may have stopped reading a system
 NEVER = 10_000  # days
 
 
@@ -411,6 +412,9 @@ def opendata(_: str, ask: Ask) -> Found:
                 covered[board] = max(covered.get(board, ""), row["scraped_at"])
             # Workday gives no date for jobs over 30 days old.
             if not here or day < oldest or (system == "workday" and not row.get("updated_at")):
+                continue
+            # In December 2026 it stopped reading iCIMS for good; such a job may long be gone.
+            if _stamp(row["scraped_at"]) < time.time() - _FRESH_DAYS * DAY:
                 continue
             if board and ask.scope.wants(title):
                 fitting[board] += 1

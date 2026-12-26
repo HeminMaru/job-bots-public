@@ -208,7 +208,10 @@ def read_json(text: str, url: str):
     try:
         return json.loads(text)
     except ValueError:
-        raise FetchError(f"{urlsplit(url).netloc} did not answer with JSON") from None
+        # What came instead, such as a page that turns away programs, in a few words.
+        title = re.search(r"<title[^>]*>([^<]{1,80})", text, re.I)
+        said = title[1].strip() if title else " ".join(text.split())[:60]
+        raise FetchError(f"{urlsplit(url).netloc} did not answer with JSON but: {said!r}") from None
 
 
 def fetch_json(url: str, body: dict | None = None, attempts: int = ATTEMPTS):

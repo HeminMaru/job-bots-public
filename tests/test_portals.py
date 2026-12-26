@@ -174,6 +174,7 @@ def test_open_data_gives_recent_us_jobs_and_the_boards_worth_reading(answers):
         row("iCIMS", "globex", "Old Security Analyst", "https://careers-globex.icims.com/jobs/5/x/job", days_old=40),
         row("iCIMS", "globex", "Security Analyst", "https://careers-globex.icims.com/jobs/6/x/job", place="Toronto, Canada"),
         row("Join", "euro", "Security Analyst", "https://join.com/7", place="Not specified"),
+        row("iCIMS", "stale", "Chef", "https://careers-stale.icims.com/jobs/8/x/job", scraped_at=moment(5)),  # not read again since
     ]
     answers(lambda url: {"chunks": ["1.gz"]} if url.endswith(".json") else gzip.compress(json.dumps(rows).encode()))
     read = Lead(Board("greenhouse", "read")).origin
@@ -223,3 +224,9 @@ def test_one_broken_oracle_server_does_not_stop_the_others(answers):
         with pytest.raises(FetchError):
             core.fetch(f"https://bad{number}.fa.oraclecloud.com/", attempts=1)
     assert core.fetch("https://good.fa.oraclecloud.com/") == "fine"
+
+
+def test_a_page_instead_of_data_is_named_in_the_note(answers):
+    answers(lambda url: b"<html><head><title>Request blocked</title></head><body>...</body></html>")
+    found = read_portal("nlx", "x", ask())
+    assert "did not answer with JSON but: 'Request blocked'" in found.note

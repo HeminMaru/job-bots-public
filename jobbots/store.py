@@ -24,6 +24,7 @@ from .screen import plain
 
 HOUR = 3600
 ACTIVE_DAYS = 3  # a job not seen for longer counts as closed until its link has been checked
+GONE_DAYS = 7  # a job not seen for longer, though its list was read since, is deleted (forget_gone)
 _FRUITFUL = 5 * HOUR  # boards that have had jobs in the field are read again this soon
 DAILY = 20 * HOUR
 _SELDOM = 68 * HOUR  # no list of companies with U.S. jobs names it
@@ -272,6 +273,14 @@ class Store:
             self.db.execute(f"INSERT INTO too_old SELECT job_url, %s FROM jobs WHERE posted = '' AND {old} ON CONFLICT DO NOTHING",
                             (self.today.isoformat(), noon, self.oldest))
             return self.db.execute(f"DELETE FROM jobs WHERE {old}", (noon, self.oldest)).rowcount
+
+    def forget_gone(self) -> int:
+        """Delete jobs not seen for GONE_DAYS though their list has been read since: taken down. Says how many. A job
+        whose list has not been read since (a site that stopped answering) is kept until its age limit."""
+        return self.db.execute(
+            """DELETE FROM jobs j USING reads r
+               WHERE r.origin = j.origin AND j.last_seen < %s AND r.at > j.last_seen + 3600""",
+            (time.time() - GONE_DAYS * DAY,)).rowcount
 
     # Which lists to read.
 

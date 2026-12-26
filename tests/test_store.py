@@ -331,3 +331,15 @@ def test_saved_companies_are_merged_when_the_rule_changes(opened, clock):
     again = opened(scope)
     assert sorted(j.company for j in visible(again)) == ["Globex Corp", "Globex Corp", "Initech"]
     assert [r["key"] for r in again.db.execute("SELECT key FROM companies ORDER BY key")] == ["globex", "initech"]
+
+
+def test_jobs_taken_down_are_deleted_but_not_those_of_a_list_that_stopped_answering(opened, clock):
+    store = opened()
+    store.save("x", Found([job(1), job(2)]))
+    store.save("y", Found([job(3)]))
+    clock.later(days=8)
+    store = opened()
+    store.save("x", Found([job(1)]))  # 2 is gone (a list that cannot close jobs itself); y could not be read since
+    assert store.forget_gone() == 1
+    assert sorted(r["job_url"][-1] for r in store.db.execute("SELECT job_url FROM jobs")) == ["1", "3"]
+

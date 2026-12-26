@@ -17,7 +17,7 @@ from .bots import EVERY, UPKEEP, place_of
 from .gather import Run
 from .reading import VERSION, read
 from .scope import Scope, load_scope
-from .store import Store
+from .store import GONE_DAYS, Store
 
 HERE = Path(__file__).parent.parent
 KEY_FILE = HERE / "serpapi.key"
@@ -68,6 +68,8 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             step("removing old jobs")
             if gone := store.forget_old():
                 print(f"{gone:,} jobs older than {scope.skip_days} days deleted")
+            if gone := store.forget_gone():
+                print(f"{gone:,} jobs taken down (not seen for {GONE_DAYS} days) deleted")
         digest = lambda: store.digest(read, VERSION)  # noqa: E731
         digest()
         work = Run(scope, lines, store, team, serpapi_key())
