@@ -9,7 +9,8 @@ name: bots
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 */4 * * *"  # every 4 hours (UTC); GitHub may start a run late when it is busy
+    - cron: "17 */4 * * *"  # every 4 hours (UTC); GitHub may start a run late when it is busy, or skip one
+      # (if timed runs stop altogether, a push that changes this file makes GitHub read the schedule again)
 permissions:
   contents: read
 concurrency: bots  # one round at a time: a round that comes due while another works waits for it
