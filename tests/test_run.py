@@ -35,7 +35,7 @@ def test_a_run_leaves_what_the_portal_needs(site):
     site.add("1", "Security Analyst", 5, "Requirements:</p><p>2+ years of experience</p><p>NIST")
     site.run()
     (row,) = site.rows("SELECT title, company, reading FROM open_jobs")
-    assert (row["company"], row["reading"]["years"], row["reading"]["asks"]) == ("Acme", 2, [[1.0, "2+ years of experience"], [1.0, "NIST"]])
+    assert (row["company"], row["reading"]["years"], row["reading"]["asks"]) == ("Acme", 2, [[1.0, ["NIST"]]])
     (run,) = site.rows("SELECT value FROM last_run")
     assert run["value"]["places"] == {"Lever": [1, 1]} and run["value"]["ended"] >= run["value"]["began"]
 
@@ -375,10 +375,9 @@ def test_only_what_a_description_says_is_kept(site):
     assert (row["fits"], row["description"], row["reading"]["years"]) == (False, "", 3)  # read, though not in the field
 
 
-def test_a_long_posting_keeps_its_weightiest_lines():
-    from jobbots.reading import ASKS_CHARS, capped
-    lines = tuple((0.3, f"nice to have {n} " + "x" * 200) for n in range(10)) + ((1.0, "must know Python"),)
-    kept = capped(lines)
-    assert [1.0, "must know Python"] in kept and sum(len(line) for _, line in kept) <= ASKS_CHARS
-    order = [next(n for n, (_, line) in enumerate(lines) if line.startswith(k[1])) for k in kept]
-    assert order == sorted(order)  # in the posting's own order
+def test_a_posting_keeps_the_skills_each_line_names_not_its_text():
+    from jobbots.reading import read, skills_named
+    assert skills_named("Experience with Splunk or QRadar, and penetration tests") == ["Splunk", "QRadar", "penetration testing"]
+    assert skills_named("We value it here") == []  # "IT" only when written in capitals
+    said = read("Analyst", "", "Requirements:\nHands-on Splunk and SIEM work\nGreat communication skills")
+    assert said["asks"] == [[1.0, ["Splunk", "SIEM"]]]  # the line without a skill is not kept

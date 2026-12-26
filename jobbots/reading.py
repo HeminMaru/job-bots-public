@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tomllib
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 
 from .asks import WISH, weighed
@@ -13,7 +15,8 @@ from .people import people
 from .screen import degree_is_enough, experience, is_guarding, needs_clearance, years_required, years_wished
 
 # Changes with the rules, so that every posting is read again by the new ones.
-VERSION = hashlib.sha256(b"".join(Path(__file__).with_name(f"{n}.py").read_bytes() for n in ("reading", "asks", "facts", "screen", "people"))).hexdigest()[:12]
+_FILES = ("reading.py", "asks.py", "facts.py", "screen.py", "people.py", "skills.toml")
+VERSION = hashlib.sha256(b"".join(Path(__file__).with_name(n).read_bytes() for n in _FILES)).hexdigest()[:12]
 
 _ENTRY = re.compile(
     r"\bentry[- ]level (?:role|position|job|opportunit\w+|analyst|engineer|auditor|consultant|candidate|professional|partner|cyber\w*|information security)\b"
@@ -37,20 +40,34 @@ _SEASONED = [re.compile(p, re.I) for p in (
 )]
 
 
-ASKS_CHARS = 1500  # of a posting's lines kept for the portal's skill matching; every job's facts must fit in the database
-LINE_CHARS = 300
+_WORD = re.compile(r"[^\W_]+(?:[+#]+)?")  # as the portal splits words (candidates/scoring.py)
 
 
-def capped(lines: tuple[tuple[float, str], ...], most: int = ASKS_CHARS) -> list[list]:
-    """The weightiest lines, in their own order, up to `most` characters in all: a long posting keeps what it needs
-    most (the lines under "Requirements" before those under "Nice to have")."""
-    keep, left = set(), most
-    for at, (weight, line) in sorted(enumerate(lines), key=lambda x: -x[1][0]):
-        line = line[:LINE_CHARS]
-        if len(line) <= left:
-            keep.add(at)
-            left -= len(line)
-    return [[weight, line[:LINE_CHARS]] for at, (weight, line) in enumerate(lines) if at in keep]
+@cache
+def _skills() -> dict[str, list[tuple[list[str], bool, str]]]:
+    """Every skill of the portal's catalog (skills.toml) by its first word: its words, whether capitals matter, its name."""
+    found: dict[str, list[tuple[list[str], bool, str]]] = {}
+    catalog = tomllib.loads(Path(__file__).with_name("skills.toml").read_text(encoding="utf-8"))["skills"]
+    for kind in catalog.values():
+        for topic in kind["topics"]:
+            name, *_ = spellings = topic.split("|")
+            for spelling in spellings:
+                exact = len(spelling) <= 4 and spelling != spelling.lower()  # OT, IaC and Epic only when written so
+                parts = _WORD.findall(spelling if exact else spelling.lower())
+                found.setdefault(parts[0].lower(), []).append((parts, exact, name))
+    return found
+
+
+def skills_named(line: str) -> list[str]:
+    """The catalog's skills that a line names, each once, in the order they come: what the portal matches people on."""
+    written = _WORD.findall(line)
+    plain = [w.lower() for w in written]
+    names: dict[str, None] = {}
+    for at, word in enumerate(plain):
+        for parts, exact, name in _skills().get(word, ()):
+            if (written if exact else plain)[at : at + len(parts)] == parts:
+                names[name] = None
+    return list(names)
 
 
 def read(title: str, location: str, text: str) -> dict:
@@ -69,7 +86,8 @@ def read(title: str, location: str, text: str) -> dict:
         "gig": bool(_GIG.search(text)),  # rating answers for AI companies
         "clearance": needs_clearance(text, title)[:300],  # the line that asks for a clearance or citizenship
         "guarding": is_guarding(title, text),
-        "asks": capped(weighed(text)),  # the lines the portal looks in for skills
+        # For each line that names skills: how much it counts and which (not its text, to keep every job small).
+        "asks": [[weight, names] for weight, line in weighed(text) if (names := skills_named(line))],
         **asdict(read_facts(title, location, text)),
         **people(text),  # whom it reports to, and a person it names
     }

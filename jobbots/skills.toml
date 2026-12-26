@@ -1,0 +1,79 @@
+# The skills the portal matches people on, copied from job-portal/candidates/catalog.toml ([skills.*]); keep the
+# two the same. The bots save which of these each line of a posting names (reading.py: skills_named), so that
+# only the names are kept, not the text. A change here reads every job again (reading.VERSION).
+
+[skills.audits]
+counts = 8
+topics = ["IT audit|IT audits|technology audit|security audit|security audits|compliance audits|external audits|internal audits|SOC audits", "audits|auditors|auditing|internal audit|external audit|audit support|audit requests|audit findings|audit readiness|audit activities|audit documentation|audit reports", "ITGC|IT general controls|general controls", "risk assessment|risk assessments|risk analysis|assess risk|security assessments", "gap assessment|gap assessments|gap analysis", "control testing|test controls|testing of controls|control effectiveness", "audit evidence|evidence collection|collect evidence|gather evidence", "GRC|governance, risk"]
+
+[skills.standards]
+counts = 5
+topics = ["SOC 2|SOC2|SOC 1", "ISO 27001|ISO27001|ISO/IEC 27001|ISO 27000", "ISO 42001|ISO/IEC 42001", "NIST", "HIPAA", "PCI DSS|PCI-DSS|PCI", "HITRUST", "FedRAMP", "CMMC", "COBIT", "GDPR|CCPA", "NERC CIP|NERC", "CJIS"]
+
+[skills."security testing"]
+counts = 5
+topics = ["vulnerability assessment|vulnerability assessments|vulnerability management|vulnerability scanning|vulnerability scans|vulnerability scanners|VAPT", "penetration testing|penetration tests|penetration test|pentesting|pentest|pen testing|pen tests", "bug bounty|HackerOne", "OWASP", "Burp Suite|Burp", "Nessus|Tenable", "CVSS", "red team|red teaming|adversary emulation|adversary simulation", "exploit development|exploit writing|binary exploitation|exploit chains", "reverse engineering|reversing", "Cobalt Strike|C2", "Qualys|Rapid7", "iOS|Android"]
+
+[skills.monitoring]
+counts = 4
+topics = ["Splunk", "SIEM", "Sentinel", "QRadar", "Elastic|Elasticsearch", "SOAR", "KQL", "detection engineering|detection rules|detection-as-code", "threat hunting|hunt for threats"]
+
+[skills."incident response"]
+counts = 2
+topics = ["incident response|respond to incidents|incident handling", "digital forensics|forensics|forensic", "malware analysis", "threat intelligence"]
+
+[skills."endpoint tools"]
+counts = 2
+topics = ["EDR|XDR|endpoint detection", "CrowdStrike|Falcon", "Microsoft Defender|Defender", "SentinelOne|Carbon Black", "Intune"]
+
+[skills.identity]
+counts = 4
+topics = ["IAM|identity and access management|identity & access management", "Okta", "SailPoint|Saviynt", "CyberArk|privileged access|PAM", "Active Directory|Entra ID|Entra", "SAML|OAuth|OIDC|SSO"]
+
+[skills.networks]
+counts = 4
+topics = ["firewall|firewalls", "Palo Alto|Fortinet|Cisco|Check Point", "Zscaler|SASE", "routing|switching|VLANs", "IDS|IPS|IDS/IPS", "WAF"]
+
+[skills.cloud]
+counts = 4
+topics = ["AWS|Amazon Web Services", "Azure", "GCP|Google Cloud", "Kubernetes|containers|Docker", "Terraform|infrastructure as code|IaC"]
+
+[skills.programming]
+counts = 4
+topics = ["Python", "scripting|automation scripts", "PowerShell|Bash", "Java", "C++|C#", "Golang|Rust", "JavaScript|TypeScript", "software development|software engineering|production code"]
+
+[skills."application security"]
+counts = 4
+topics = ["OWASP", "Burp Suite|Burp", "SAST|DAST|static analysis", "threat modeling|threat models|threat modelling", "code review|code reviews|secure coding", "CI/CD", "SDLC"]
+
+[skills.certificates]
+counts = 4
+topics = ["Security+|Sec+", "CySA+|CySA", "ISC2|(ISC)²|(ISC)2|Certified in Cybersecurity", "CISSP", "CISA", "CISM", "CRISC", "OSCP|OSCE|OSWE|OSEP", "CEH", "GIAC|GCIH|GCIA|GCFA|GPEN|GSEC|GREM", "CCSP", "CPA", "CCNA|CCNP"]
+
+[skills."GRC tools"]
+counts = 3
+topics = ["ServiceNow", "Archer", "OneTrust", "AuditBoard", "Vanta|Drata", "MetricStream"]
+
+[skills."industrial systems"]
+counts = 6
+topics = ["ICS|industrial control|industrial control systems", "SCADA", "PLC|PLCs|programmable logic", "OT"]
+
+[skills."systems administration"]
+counts = 4
+topics = ["systems administration|system administration|administering", "VMware|Hyper-V|virtualization", "Windows Server", "Microsoft 365|M365|Office 365", "help desk|helpdesk"]
+
+[skills.cryptography]
+counts = 5
+topics = ["PKI|certificate authority|certificate lifecycle", "HSM|HSMs", "cryptography|cryptographic"]
+
+[skills."government systems"]
+counts = 5
+topics = ["ATO|authority to operate", "STIG|STIGs", "eMASS|ACAS", "ISSO|ISSM"]
+
+[skills."building AI"]
+counts = 4
+topics = ["machine learning|PyTorch|TensorFlow", "LLM|LLMs|large language models", "agentic|AI agents"]
+
+[skills."business software"]
+counts = 5
+topics = ["SAP", "Dynamics 365", "Epic", "Oracle", "Workday", "Salesforce"]
