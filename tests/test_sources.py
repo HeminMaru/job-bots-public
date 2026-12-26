@@ -391,6 +391,17 @@ def sap_posting(until="Fri Jan 01 06:00:00 UTC 2100"):
         </span><span>Similar jobs</span>"""
 
 
+def test_a_workable_posting_is_read_from_workables_data(monkeypatch):
+    asked = []
+    monkeypatch.setattr(pages, "allowed", lambda url: True)
+    monkeypatch.setattr(pages, "fetch", lambda url, **_: '<script src="app.js"></script><link href="https://apply.workable.com/acme/j/AB12/">')
+    monkeypatch.setattr(pages, "fetch_json", lambda url: asked.append(url) or {
+        "description": "<p>Defend</p>", "requirements": "<p>NIST</p>", "published": "2026-12-20T00:00:00.000Z"})
+    found = job(company="Acme", url="https://apply.workable.com/j/AB12", source="workable", place="")
+    assert pages.read_posting(found) == "<p>Defend</p><p>Requirements:</p><p>NIST</p>"
+    assert asked == ["https://apply.workable.com/api/v2/accounts/acme/jobs/AB12"] and found.posted == "2026-12-20"
+
+
 def test_a_successfactors_posting(monkeypatch):
     monkeypatch.setattr(pages, "allowed", lambda url: True)
     monkeypatch.setattr(pages, "fetch", lambda url, **_: sap_posting())

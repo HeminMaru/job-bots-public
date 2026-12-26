@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from .boards import Board, find_boards
-from .core import FetchError, Job, allowed, fetch, posted_date
+from .core import FetchError, Job, allowed, fetch, fetch_json, posted_date
 from .screen import plain
 
 _JOB_PATH = re.compile(
@@ -205,6 +205,18 @@ def _open(url: str, attempts: int = 2) -> tuple[str, _Page]:
     return markup, page
 
 
+def _workable_posting(job: Job, markup: str) -> str:
+    """Workable's posting pages are drawn by a script, so the job is taken from Workable's data on it. A link such
+    as /j/CODE leads to the company's own address, which the page shows."""
+    code = job.job_url.rstrip("/").rsplit("/j/", 1)[-1]
+    found = re.search(rf"apply\.workable\.com/([\w-]+)/j/{re.escape(code)}\b", f"{job.job_url} {markup}")
+    if not found:
+        return ""
+    data = fetch_json(f"https://apply.workable.com/api/v2/accounts/{found[1]}/jobs/{code}")
+    job.posted = min(filter(None, (job.posted, (data.get("published") or "")[:10])), default="")
+    return f"{data.get('description') or ''}<p>Requirements:</p>{data.get('requirements') or ''}"
+
+
 _TELLS_ALL = re.compile(r"(?is)(?=.*\bexperience\b)(?=.*\b(?:responsibilit|qualification|requirement))")
 
 
@@ -228,6 +240,8 @@ _JAZZHR_NAME = re.compile(r'(?s)"@type": "Organization",\s*"name": (".*?"),\n')
 def read_posting(job: Job) -> str:
     """The description on a posting's page as HTML. Also fills in what the job's source left out."""
     markup, page = _open(job.job_url)
+    if urlsplit(job.job_url).hostname == "apply.workable.com":
+        return _workable_posting(job, markup)
     if job.source == "jazzhr" and (found := _JAZZHR.search(markup)):
         job.location = plain(found[1]).strip()
         if name := _JAZZHR_NAME.search(markup):
