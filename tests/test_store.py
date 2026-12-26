@@ -375,3 +375,20 @@ def test_a_save_that_keeps_colliding_is_given_up(opened, clock, monkeypatch):
     with pytest.raises(psycopg.errors.DeadlockDetected):
         store.save("x", Found([job(1, posted=clock.ago(1))]))
     assert visible(store) == [] and store.last_read("x").at == 0
+
+
+def test_saves_of_bots_working_side_by_side_take_turns(opened, clock):
+    one, other = opened(), opened()
+    done = threading.Event()
+
+    def save():
+        other.save("y", Found([job(2, posted=clock.ago(1))]))
+        done.set()
+
+    with one._writing():  # one bot is in the middle of a save
+        one.db.execute("UPDATE jobs SET title = title")
+        waiting = threading.Thread(target=save)
+        waiting.start()
+        assert not done.wait(1)  # the other waits its turn instead of writing alongside
+    waiting.join(10)
+    assert done.is_set() and titles(one) == ["Security Analyst"]

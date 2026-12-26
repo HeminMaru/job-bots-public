@@ -8,7 +8,8 @@ import json
 import random
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -129,6 +130,9 @@ _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
 _LOCK = 7_205_914  # held by whoever changes what every run shares (the schema, companies, the run summary)
 UNREAD = 20_000  # descriptions asked for in one run, newest first; the rest wait for later runs
 _BOT_LOCKS = 7_205_916  # with a bot's number: held while that bot works, so that one bot never runs twice at once
+# Held by a write that touches many jobs, or companies and jobs, until it ends: such writes take turns, so two can
+# never wait on each other (a deadlock). Each lasts seconds; the bots' slow part, reading the sites, still runs side by side.
+_SAVE_LOCK = 7_205_917
 
 
 @dataclass(frozen=True)
@@ -176,6 +180,13 @@ class Store:
         sql = "SELECT pg_try_advisory_lock(%s, %s) AS mine"
         return {name for name in sorted(team) if self.db.execute(sql, (_BOT_LOCKS, number[name])).fetchone()["mine"]}
 
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        """A transaction that waits its turn among the writes that touch many jobs (see _SAVE_LOCK)."""
+        with self.db.transaction():
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))
+            yield
+
     def _mark_titles(self) -> None:
         """When the field changes, look again at every saved job, and read again the lists that depend on titles."""
         scope = self.scope
@@ -184,6 +195,7 @@ class Store:
             return
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))  # and the jobs change: wait for saves
             if (before := self.note("wanted")) == wanted:
                 return
             changed = [(r["id"], not r["fits"]) for r in self.db.execute("SELECT id, title, fits FROM jobs") if scope.wants(r["title"]) != r["fits"]]
@@ -205,6 +217,7 @@ class Store:
             return
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))  # another run may be at the same change
+            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_SAVE_LOCK,))  # and the jobs change: wait for saves
             if self.note("companies") == rule:
                 return
             alike: dict[str, list[dict]] = defaultdict(list)
@@ -270,7 +283,7 @@ class Store:
             return 0
         noon = time.mktime(date.fromisoformat(self.oldest).timetuple())
         old = "CASE WHEN posted = '' THEN first_seen < %s ELSE left(posted, 10) < %s END"
-        with self.db.transaction():
+        with self._writing():
             # Lists that give no dates would otherwise bring these back as new jobs.
             self.db.execute(f"INSERT INTO too_old SELECT job_url, %s FROM jobs WHERE posted = '' AND {old} ON CONFLICT DO NOTHING",
                             (self.today.isoformat(), noon, self.oldest))
@@ -279,10 +292,11 @@ class Store:
     def forget_gone(self) -> int:
         """Delete jobs not seen for GONE_DAYS though their list has been read since: taken down. Says how many. A job
         whose list has not been read since (a site that stopped answering) is kept until its age limit."""
-        return self.db.execute(
-            """DELETE FROM jobs j USING reads r
-               WHERE r.origin = j.origin AND j.last_seen < %s AND r.at > j.last_seen + 3600""",
-            (time.time() - GONE_DAYS * DAY,)).rowcount
+        with self._writing():
+            return self.db.execute(
+                """DELETE FROM jobs j USING reads r
+                   WHERE r.origin = j.origin AND j.last_seen < %s AND r.at > j.last_seen + 3600""",
+                (time.time() - GONE_DAYS * DAY,)).rowcount
 
     # Which lists to read.
 
@@ -386,7 +400,7 @@ class Store:
     def _save(self, origin: str, found: Found, back: bool, now: float, before: Read, since: str) -> int:
         """`save`, in one transaction: all of it is saved, or none."""
         new = 0
-        with self.db.transaction():
+        with self._writing():
             if found.jobs is None:
                 if found.full:
                     self.db.execute("UPDATE jobs SET last_seen = %s WHERE origin = %s AND closed IS NULL AND last_seen < %s",
@@ -484,7 +498,7 @@ class Store:
     def described(self, job: Job) -> None:
         """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""
         day, moment = posted_moment(job.posted, self.today)
-        with self.db.transaction():
+        with self._writing():  # a neater company name changes all its jobs
             if (day and day[:10] < self.oldest) or not self.scope.covers(job.location):
                 self._too_old.add(job.job_url)
                 self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
@@ -514,8 +528,9 @@ class Store:
             if r["id"] not in found and same(r["title"]) == same(r["twin"]):
                 found[r["id"]] = r["link"]
         if found:
-            self.db.execute("UPDATE jobs SET employer_url = x.link FROM unnest(%s::bigint[], %s::text[]) x(id, link) WHERE jobs.id = x.id",
-                            (list(found), [_clean(v) for v in found.values()]))
+            with self._writing():
+                self.db.execute("UPDATE jobs SET employer_url = x.link FROM unnest(%s::bigint[], %s::text[]) x(id, link) WHERE jobs.id = x.id",
+                                (list(found), [_clean(v) for v in found.values()]))
         return len(found)
 
     def known_boards(self, company: str) -> list[tuple[str, str, str]]:
