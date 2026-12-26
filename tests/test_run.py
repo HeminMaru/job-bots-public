@@ -284,8 +284,7 @@ def test_jobs_outside_the_field_wait_while_the_database_is_nearly_full(url, monk
     monkeypatch.setattr(Store, "size", lambda self: 800 * 2**20)
     assert run_once(store, scope, {"nlx"}).crew.notes == []
     assert asked == ["title:(cyber)", 'title:("software engineer")']
-    # The field's own search goes back to the age limit, the other only a few days.
-    assert back["title:(cyber)"] < time.time() - 20 * 86_400 < time.time() - 4 * 86_400 < back['title:("software engineer")']
+    assert back["title:(cyber)"] == back['title:("software engineer")'] < time.time() - 20 * 86_400  # both to the age limit
     clock.later(hours=2)
     monkeypatch.setattr(Store, "size", lambda self: 900 * 2**20)  # past four fifths of it
     run = run_once(store, scope, {"nlx"})

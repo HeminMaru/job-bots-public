@@ -45,9 +45,6 @@ _READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bam
 # Past this share of the space the database may take (its plan's limit), the searches for jobs outside the field
 # stop, so that there is always room for the jobs in it.
 FULL = 0.8
-# How far back the searches for jobs outside the field go. The exchange has some 350 such jobs a day: going back to
-# the age limit would take longer than a run, and the newest are those worth having.
-_NEARBY_DAYS = 3
 _CHECKS = 600  # links opened in one run; the longest unchecked come first
 _FOLLOWS = 800  # job-board links followed to the employer in one run; the newest jobs first
 _FOLLOWED = ("nlx",)  # job boards whose links lead on to the employer's own page; see links.py
@@ -188,8 +185,6 @@ class Run:
             return
         back = now - last.back_at > portal.full_days * DAY
         since = self.oldest if back else max(self.oldest, last.at - _OVERLAP)
-        if part in self.nearby:
-            since = max(since, now - _NEARBY_DAYS * DAY)
         self._lists += name in LISTS
         self.crew.add(name, partial(self._portal_read, name, origin, back), read_portal, name, part,
                       Ask(self.scope, since, last.tag, self.direct, self.named))

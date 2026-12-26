@@ -13,12 +13,14 @@ on:
       # (if timed runs stop altogether, a push that changes this file makes GitHub read the schedule again)
 permissions:
   contents: read
-concurrency: bots  # one round at a time: a round that comes due while another works waits for it
 jobs:
   bot:
     name: ${{ matrix.bot }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Each bot works for as long as it has work, up to GitHub's limit of 6 hours a job. A bot whose last run is still
+    # going waits for it (a newer turn takes the place of one already waiting), while the other bots go ahead.
+    concurrency: bot-${{ matrix.bot }}
+    timeout-minutes: 360
     strategy:
       fail-fast: false  # one board's trouble stops no other
       matrix:
@@ -41,7 +43,7 @@ jobs:
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
       # --public-log: anyone can read these logs, so they name no company or site; the notes stay in the database.
-      - run: python -u -m jobbots --bot ${{ matrix.bot }} --within 50m --public-log  # the job itself is cut off at 60
+      - run: python -u -m jobbots --bot ${{ matrix.bot }} --within 340m --public-log  # stops in time to save before GitHub's 6 hours
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
