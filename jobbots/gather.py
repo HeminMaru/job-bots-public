@@ -39,12 +39,9 @@ _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of
 _WORKDAY_SECONDS = 10 * 60  # spent on newly found Workday sites in each session
 _WORKDAY_EVERY = 5 * HOUR  # between such sessions
 _WORKDAY_REST = 6 * HOUR  # how long to leave Workday alone after it has refused us
-# Every known board on these is read in turn, whatever its jobs: the bots collect the whole job market.
+# Every known board on these is read in turn, whatever its jobs: the bots collect the whole job market. A run reads
+# as many as its time allows, the most promising first, and those it has no time for wait for the next run.
 _READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bamboohr", "paylocity", "oracle")
-# Boards read in one run where the site limits its readers. GitHub skips many timed runs, so each run that happens
-# reads more; what the reading deadline cuts off waits for the next run.
-_MOST = {"greenhouse": 2000}
-_FIND_BOARDS = 300  # postings opened in one run to learn their company's board, where job links do not say (BY_COMPANY)
 # Neon's free plan holds half a gigabyte. Past this, the searches for jobs outside the field stop, so that there
 # is always room for the jobs in it.
 ROOM = 400 * 1024 * 1024
@@ -244,7 +241,7 @@ class Run:
         listed = {x.origin: x for x in self._listed}
         for system in _READ_ALL:
             due = [x for x in self.store.leads(system) if system in self.team or ("companies" in self.team and x.origin in listed)]
-            for lead in due[: _MOST.get(system)]:
+            for lead in due:
                 self._board(lead)
         for system in BY_COMPANY:
             if system in self.team:
@@ -262,11 +259,12 @@ class Run:
         self._next_site()
 
     def _find_boards(self, system: str) -> None:
-        """Open a posting of each company whose board on this system is not known yet: its page links to the board."""
+        """Open a posting of each company whose board on this system is not known yet: its page links to the board.
+        As many as the run's time allows; the others are looked for next run."""
         known = self.store.boards_by_company([system])
-        todo = [j for j in self.store.one_job_each(system) if (system, name_key(j.company)) not in known]
-        for job in todo[:_FIND_BOARDS]:
-            self.crew.add(system, self.store.add_leads, board_of_posting, job)
+        for job in self.store.one_job_each(system, BY_COMPANY[system]):
+            if (system, name_key(job.company)) not in known:
+                self.crew.add(system, self.store.add_leads, board_of_posting, job)
 
     def _next_site(self) -> None:
         """One Workday site after the other. Postings found meanwhile are read in between."""

@@ -251,6 +251,13 @@ def test_a_site_that_asks_for_fewer_requests_is_left_alone(monkeypatch, wait, re
     assert "asks for fewer requests" in read_portal("workable", "x", ask()).note
 
 
+def test_workable_turning_its_search_readers_away_leaves_its_boards_open(monkeypatch):
+    monkeypatch.setattr(core, "_send", lambda url, *_: (429, {"Retry-After": "600"}, b"") if "//jobs." in url else (200, {}, b"fine"))
+    assert "asks for fewer requests" in read_portal("workable", "x", ask()).note
+    assert "left alone" in read_portal("workable", "x", ask()).note  # the search waits for the next run
+    assert core.fetch("https://apply.workable.com/api/v1/widget/accounts/acme") == "fine"  # the boards do not
+
+
 def test_one_broken_oracle_server_does_not_stop_the_others(answers):
     answers(lambda url: 503 if "//bad" in url else "fine")
     for number in range(5):

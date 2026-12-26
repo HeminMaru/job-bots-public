@@ -249,16 +249,29 @@ def test_a_posting_shows_the_board_its_link_does_not_name(url, monkeypatch, cloc
     scope = Scope(titles=["security"], skip_days=21)
     store = Store(url, date.fromisoformat(clock.ago(0)), scope)
     link = "https://recruiting.paylocity.com/recruiting/Jobs/Details/3"
+    search = "https://jobs.workable.com/view/AbC/security-analyst"  # the pages of Workable's job search name no board
     store.save("bot opendata", Found([Job("Security Analyst", "10,000 Degrees", "Austin, TX", link, link, "paylocity", clock.ago(1),
                                           seen=time.time() - 3600)]))
+    store.save("bot workable", Found([Job("Security Analyst", "Acme", "Austin, TX", search, search, "workable", clock.ago(1))]))
     opened, read = [], []
     monkeypatch.setattr(gather, "read_page", lambda url, follow: opened.append(url) or ([Board("paylocity", "g1")], []))
     monkeypatch.setattr(gather, "read_lead", lambda lead, *_: read.append(lead.board.slug) or Found([]))
+    monkeypatch.setattr(gather, "read_portal", lambda *_: Found([]))
     for _ in range(2):
-        run_once(store, scope, {"paylocity"})
+        run_once(store, scope, {"paylocity", "workable"})
     assert opened == [link]  # once known, the board is not looked for again
     assert store.boards_by_company(["paylocity"]) == {("paylocity", name_key("10,000 Degrees")): Board("paylocity", "g1")}
     assert read == []  # the open data showed its jobs an hour ago, which is as good as reading it
+
+
+@pytest.mark.parametrize(("team", "minutes"), [({"greenhouse"}, 50), ({"greenhouse", "upkeep"}, 40)])
+def test_only_the_upkeep_stops_reading_early(url, monkeypatch, team, minutes):
+    """The upkeep keeps the end of its time for checking links; the other bots read for all of theirs."""
+    left = []
+    monkeypatch.setattr(cli.faulthandler, "dump_traceback_later", lambda *_, **__: None)
+    monkeypatch.setattr(Run, "start", lambda self: left.append((self.crew.deadline - time.monotonic()) / 60))
+    assert cli.run(url, Scope(titles=["security"]), [], team, within=50 * 60) == 0
+    assert minutes - 1 < left[0] <= minutes
 
 
 def test_jobs_outside_the_field_wait_while_the_database_is_nearly_full(url, monkeypatch, clock):

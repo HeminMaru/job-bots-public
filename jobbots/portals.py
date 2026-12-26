@@ -385,8 +385,9 @@ def newgrad(address: str, ask: Ask) -> Found:
 _OPEN_DATA = "https://riley-dorrington.github.io/job-board-data/data/chunks/"
 _SLUGGED = ("greenhouse", "lever", "ashby")  # the open data names these companies by their board's address
 # Job links on these do not name the board, so the open data's rows are matched to known boards by company.
-# The bots learn the boards from the postings' pages (see gather.board_of_posting).
-BY_COMPANY = ("workable", "paylocity")
+# The bots learn the boards from the pages of postings at these addresses (see gather.board_of_posting); the pages
+# of Workable's own job search name no board.
+BY_COMPANY = {"workable": "https://apply.workable.com/", "paylocity": "https://recruiting.paylocity.com/"}
 # These tell more when asked themselves: dates, descriptions or which jobs have closed. On boards that are read
 # directly, the open data's copies of their jobs are left out, so that two lists do not keep taking the jobs in turn.
 _READ_DIRECTLY = (*_SLUGGED, *BY_COMPANY, "bamboohr")

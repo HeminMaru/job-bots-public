@@ -113,9 +113,10 @@ trouble: Counter[str] = Counter()  # failures in a row, by site
 
 
 def _site(url: str) -> str:
-    """Whom a failure is blamed on. Oracle's customers each have a server of their own, so one can be down alone."""
+    """Whom a failure is blamed on. Oracle's customers each have a server of their own, so one can be down alone,
+    and Workable's job search turns readers away while its companies' boards still let them in."""
     host = urlsplit(url).hostname or ""
-    return host if host.endswith(".oraclecloud.com") else ".".join(host.split(".")[-2:])
+    return host if host.endswith(".oraclecloud.com") or host == "jobs.workable.com" else ".".join(host.split(".")[-2:])
 
 
 def _ask(url: str, body: dict | None, timeout: int, attempts: int, tag: str = "") -> tuple[bytes | None, str]:

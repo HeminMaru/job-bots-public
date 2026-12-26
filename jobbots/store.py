@@ -365,12 +365,13 @@ class Store:
         rows = self.db.execute("SELECT system, slug, host, company FROM boards WHERE system = ANY(%s) AND company != ''", (list(systems),))
         return {(r["system"], name_key(r["company"])): Board(r["system"], r["slug"], r["host"]) for r in rows}
 
-    def one_job_each(self, source: str) -> list[Job]:
-        """An open job of each company that has some from this source, those with jobs in the field first. Which of
-        a company's jobs is chance, so that one whose page does not help is not the one tried every time."""
-        return self._jobs("""jobs.id IN (SELECT DISTINCT ON (company_id) id FROM jobs WHERE source = %s AND closed IS NULL
+    def one_job_each(self, source: str, address: str) -> list[Job]:
+        """An open job of each company that has some from this source at this address, those with jobs in the field
+        first. Which of a company's jobs is chance, so that one whose page does not help is not the one tried every time."""
+        return self._jobs("""jobs.id IN (SELECT DISTINCT ON (company_id) id FROM jobs
+                                          WHERE source = %s AND starts_with(job_url, %s) AND closed IS NULL
                                           ORDER BY company_id, fits DESC, random())
-                             ORDER BY fits DESC, random()""", source, every=True)
+                             ORDER BY fits DESC, random()""", source, address, every=True)
 
     def size(self) -> int:
         """How many bytes the database takes up."""

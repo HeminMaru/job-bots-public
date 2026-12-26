@@ -40,12 +40,13 @@ def seconds(text: str) -> int:
     return int(m[1]) * {"m": 60, "h": 3600, "d": 86_400}[m[2]]
 
 
-_WRAP_UP = 0.2  # of the time limit, kept for checking links and following them to the employer
+_WRAP_UP = 0.2  # of the time limit, kept by the upkeep for checking links and following them to the employer
 
 
 def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float = 0, public_log: bool = False) -> int:
     """One run of the team's bots. 0 if it went well, 1 if every site failed, 2 if other runs are at work with all of them.
-    `within` seconds (0: no limit): reading stops in time to check links, follow them and save the summary.
+    `within` seconds from the start (0: no limit): reading stops then, the upkeep's earlier, in time to check links and
+    follow them. A few minutes are left over for reads already going and for saving the summary.
     `public_log`: the notes, which name companies and sites, are only counted here (a public repository's logs can be
     read by anyone); they are kept in the database either way (the last_run view)."""
     began_at = time.monotonic()
@@ -73,9 +74,10 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         digest = lambda: store.digest(read, VERSION)  # noqa: E731
         digest()
         work = Run(scope, lines, store, team, serpapi_key())
-        end = time.monotonic() + within if within else float("inf")
+        end = began_at + within if within else float("inf")
         try:
-            work.crew.deadline = end - within * _WRAP_UP
+            # Only the upkeep has work after the reading: the other bots read for all of their time.
+            work.crew.deadline = end - within * _WRAP_UP if UPKEEP in team else end
             step("reading the job sites")
             work.start()
             work.crew.run(digest, SAVE_SECONDS)
