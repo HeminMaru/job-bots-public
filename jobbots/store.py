@@ -377,6 +377,12 @@ class Store:
         """How many bytes the database takes up."""
         return self.db.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"]
 
+    def limit(self) -> int:
+        """How many bytes the database may take, as Neon sets it for the plan (1 GB on the free plan since October
+        2026), or 0 where no limit is set."""
+        n = self.db.execute("SELECT pg_size_bytes(current_setting('neon.max_cluster_size', true)) AS n").fetchone()["n"]
+        return max(n or 0, 0)
+
     def companies(self) -> set[str]:
         """Names of the companies whose boards are known."""
         return {name_key(x) for row in self.db.execute("SELECT slug, company FROM boards") for x in row.values()}

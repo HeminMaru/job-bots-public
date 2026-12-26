@@ -42,9 +42,9 @@ _WORKDAY_REST = 6 * HOUR  # how long to leave Workday alone after it has refused
 # Every known board on these is read in turn, whatever its jobs: the bots collect the whole job market. A run reads
 # as many as its time allows, the most promising first, and those it has no time for wait for the next run.
 _READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bamboohr", "paylocity", "oracle")
-# Neon's free plan holds half a gigabyte. Past this, the searches for jobs outside the field stop, so that there
-# is always room for the jobs in it.
-ROOM = 400 * 1024 * 1024
+# Past this share of the space the database may take (its plan's limit), the searches for jobs outside the field
+# stop, so that there is always room for the jobs in it.
+FULL = 0.8
 # How far back the searches for jobs outside the field go. The exchange has some 350 such jobs a day: going back to
 # the age limit would take longer than a run, and the newest are those worth having.
 _NEARBY_DAYS = 3
@@ -156,10 +156,13 @@ class Run:
 
     def _no_room(self) -> set[str]:
         """The searches for jobs outside the field, if the database is nearly full: those in it come first."""
-        size = self.store.size() if self.nearby and "nlx" in self.team else 0
-        if size < ROOM:
+        if not self.nearby or "nlx" not in self.team:
             return set()
-        self.crew.notes.append(f"{PLACES['nlx']}: the database is nearly full ({size // 2**20} MB), so jobs outside the field are not searched for")
+        size, limit = self.store.size(), self.store.limit()
+        if not limit or size < FULL * limit:
+            return set()
+        self.crew.notes.append(f"{PLACES['nlx']}: the database is nearly full ({size // 2**20} of {limit // 2**20} MB), "
+                               "so jobs outside the field are not searched for")
         return self.nearby
 
     def finish(self) -> None:

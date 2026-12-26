@@ -279,15 +279,17 @@ def test_jobs_outside_the_field_wait_while_the_database_is_nearly_full(url, monk
     monkeypatch.setattr(gather, "read_portal", lambda name, part, ask: asked.append(part) or back.update({part: ask.since}) or Found([]))
     scope = Scope(titles=["cyber"], nearby_titles=["software engineer"], skip_days=21)
     store = Store(url, date.fromisoformat(clock.ago(0)), scope)
-    assert 0 < store.size() < gather.ROOM
+    assert store.size() > 0 and store.limit() == 0  # no limit is set here; Neon sets its plan's
+    monkeypatch.setattr(Store, "limit", lambda self: 1024 * 2**20)
+    monkeypatch.setattr(Store, "size", lambda self: 800 * 2**20)
     assert run_once(store, scope, {"nlx"}).crew.notes == []
     assert asked == ["title:(cyber)", 'title:("software engineer")']
     # The field's own search goes back to the age limit, the other only a few days.
     assert back["title:(cyber)"] < time.time() - 20 * 86_400 < time.time() - 4 * 86_400 < back['title:("software engineer")']
     clock.later(hours=2)
-    monkeypatch.setattr(Store, "size", lambda self: gather.ROOM + 1)
+    monkeypatch.setattr(Store, "size", lambda self: 900 * 2**20)  # past four fifths of it
     run = run_once(store, scope, {"nlx"})
-    assert asked[2:] == ["title:(cyber)"] and "nearly full" in run.crew.notes[0]
+    assert asked[2:] == ["title:(cyber)"] and "nearly full (900 of 1024 MB)" in run.crew.notes[0]
 
 
 # Runs with Google.

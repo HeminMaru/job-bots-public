@@ -99,7 +99,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         for source, counts in store.saved().items():
             place = totals.setdefault(place_of(source), [0, 0])
             place[0], place[1] = place[0] + counts[0], place[1] + counts[1]
-        megabytes = store.size() // 2**20  # Neon's free plan holds 512
+        megabytes, limit = store.size() // 2**20, store.limit() // 2**20
         store.keep_run(team, {"began": begun, "ended": time.time(), "problems": notes, "places": totals, "megabytes": megabytes})
         for place, (saved, fits) in sorted(totals.items()):
             print(f"{place:24} {saved:8,} saved {fits:6,} in the field")
@@ -109,7 +109,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             for note in notes:
                 print(f"note: {note}", file=sys.stderr)
         print(f"{sum(n for n, _ in totals.values()):,} jobs saved, after {(time.time() - begun) / 60:.0f} minutes", flush=True)
-        print(f"the database takes {megabytes} MB of the 512 that Neon's free plan holds", flush=True)
+        print(f"the database takes {megabytes} MB" + (f" of the {limit} its plan allows" if limit else ""), flush=True)
         return 0
     finally:
         store.close()
