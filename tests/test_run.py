@@ -381,3 +381,12 @@ def test_a_posting_keeps_the_skills_each_line_names_not_its_text():
     assert skills_named("We value it here") == []  # "IT" only when written in capitals
     said = read("Analyst", "", "Requirements:\nHands-on Splunk and SIEM work\nGreat communication skills")
     assert said["asks"] == [[1.0, ["Splunk", "SIEM"]]]  # the line without a skill is not kept
+
+
+def test_the_portal_may_list_every_open_job(site):
+    site.add("1", "Security Analyst", 0)
+    site.add("2", "Head Chef", 0)
+    site.run()
+    assert site.rows("SELECT title, fits FROM listed_jobs ORDER BY title") == [
+        {"title": "Head Chef", "fits": False}, {"title": "Security Analyst", "fits": True}]
+    assert [r["title"] for r in site.rows("SELECT title FROM open_jobs")] == ["Security Analyst"]  # as before

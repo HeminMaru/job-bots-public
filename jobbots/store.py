@@ -111,9 +111,15 @@ CREATE OR REPLACE VIEW open_jobs AS
         (SELECT jsonb_strip_nulls(to_jsonb(h) - 'key') || (SELECT value FROM notes WHERE name = 'h1b') FROM h1b AS h WHERE h.key = companies.key) AS sponsor
     FROM jobs JOIN companies ON companies.id = company_id
     WHERE fits AND closed IS NULL AND last_seen > extract(epoch FROM now()) - {ACTIVE_DAYS * DAY};
+-- Every open job, whatever its title, and whether its title is among the bots' (fits): the portal picks from these itself.
+CREATE OR REPLACE VIEW listed_jobs AS
+    SELECT jobs.id, job_url, title, companies.name AS company, location, posted, posted_at, coalesce(nullif(employer_url, ''), apply_url, job_url) AS apply_url, source, first_seen, changed, reading,
+        (SELECT jsonb_strip_nulls(to_jsonb(h) - 'key') || (SELECT value FROM notes WHERE name = 'h1b') FROM h1b AS h WHERE h.key = companies.key) AS sponsor, fits
+    FROM jobs JOIN companies ON companies.id = company_id
+    WHERE closed IS NULL AND last_seen > extract(epoch FROM now()) - {ACTIVE_DAYS * DAY};
 CREATE OR REPLACE VIEW last_run AS SELECT value FROM notes WHERE name = 'last_run';
 DO $$ BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'portal') THEN GRANT SELECT ON open_jobs, last_run TO portal; END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'portal') THEN GRANT SELECT ON open_jobs, listed_jobs, last_run TO portal; END IF;
 END $$;
 """
 _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
