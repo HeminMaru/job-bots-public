@@ -261,7 +261,7 @@ def test_a_posting_shows_the_board_its_link_does_not_name(url, monkeypatch, cloc
         run_once(store, scope, {"paylocity", "workable"})
     assert opened == [link]  # once known, the board is not looked for again
     assert store.boards_by_company(["paylocity"]) == {("paylocity", name_key("10,000 Degrees")): Board("paylocity", "g1")}
-    assert read == []  # the open data showed its jobs an hour ago, which is as good as reading it
+    assert read == ["g1"]  # read too, though the open data showed its jobs: once, as the second run is within the hour
 
 
 @pytest.mark.parametrize(("team", "minutes"), [({"greenhouse"}, 50), ({"greenhouse", "upkeep"}, 40)])

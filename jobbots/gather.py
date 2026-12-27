@@ -32,7 +32,7 @@ from .portals import (
 )
 from .scope import Scope
 from .screen import plain
-from .store import DAILY, HOUR, Store
+from .store import AGAIN, DAILY, HOUR, Store
 
 GOOGLE = "google:"
 _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of posting
@@ -248,7 +248,7 @@ class Run:
                 self._find_boards(system)
         if workday_blocked():
             return
-        mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin)]
+        mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin, AGAIN)]
         random.shuffle(mine)  # so that after a refusal the same ones are not always left
         self._sites = [(x, self.scope.workday_searches or self.scope.titles) for x in mine]
         alone = self.team <= {"workday"}  # the Workday bot in a run of its own (each bot is its own job)

@@ -151,21 +151,24 @@ def slugs(store, system="lever"):
     return [x.board.slug for x in store.leads(system)]
 
 
-def test_promising_boards_are_read_first_and_most_often(opened, clock):
+def test_boards_are_read_in_strict_turns(opened, clock):
+    """Every board of a system is read before any is read again: the never read first, most promising first, then
+    the longest unread. Only one read within the hour (by another bot in the same round) is left out."""
     store = opened()
     now = clock.real()
     store.add_leads([board("plain"), board("keen", interest=3), board("listed", seen=now), board("good", seen=now, interest=1)])
-    assert slugs(store) == ["keen", "good", "plain"]  # the open data has just shown all that "listed" has
+    assert slugs(store) == ["keen", "good", "listed", "plain"]
     store.save(board("good").origin, Found([job(1, posted=clock.ago(1))], full=True))
     store.save(board("plain").origin, Found([], full=True))
     store.save(board("keen").origin, Found([], complete=False))
-    assert slugs(store) == ["keen"]  # it could not be read
-    clock.later(hours=6)
-    assert slugs(store) == ["good", "keen"]
-    clock.later(days=3)
-    assert slugs(store) == ["good", "keen", "listed", "plain"]
-    assert store.coverage() == {"lever": (4, 2)}
-    assert store.boards_read() == {board("good").origin, board("plain").origin}
+    assert slugs(store) == ["keen", "listed"]  # "keen" could not be read; the others were just read
+    clock.later(hours=1.1)
+    assert slugs(store) == ["keen", "listed", "good", "plain"]  # a job in the field does not jump the queue
+    store.save(board("listed").origin, Found([], full=True))
+    clock.later(hours=1.1)
+    assert slugs(store) == ["keen", "good", "plain", "listed"]
+    assert store.coverage() == {"lever": (4, 3)}
+    assert store.boards_read() == {board("good").origin, board("plain").origin, board("listed").origin}
 
 
 def test_oracle_boards_are_read_daily(opened, clock):
@@ -179,13 +182,13 @@ def test_oracle_boards_are_read_daily(opened, clock):
     assert (lead.since, lead.company) == (read, "Acme Inc")
 
 
-def test_workday_boards_are_read_less_often(opened, clock):
+def test_workday_boards_take_their_turn_like_any_other(opened, clock):
     store = opened()
     store.add_leads([board("a", "workday"), board("b", "workday")])
     store.save(board("a", "workday").origin, Found([job(1, posted=clock.ago(1))]))
     store.save(board("b", "workday").origin, Found([]))
-    clock.later(days=2)
-    assert slugs(store, "workday") == ["a"]
+    clock.later(hours=2)
+    assert slugs(store, "workday") == ["a", "b"]
 
 
 def test_paid_searches_stay_inside_the_plan(opened, clock):

@@ -28,11 +28,10 @@ from .screen import plain
 HOUR = 3600
 ACTIVE_DAYS = 3  # a job not seen for longer counts as closed until its link has been checked
 GONE_DAYS = 7  # a job not seen for longer, though its list was read since, is deleted (forget_gone)
-_FRUITFUL = 5 * HOUR  # boards that have had jobs in the field are read again this soon
 DAILY = 20 * HOUR
-_SELDOM = 36 * HOUR  # no list of companies with U.S. jobs names it; new jobs there show up at most a day and a half late
-_WORKDAY = 10 * DAY  # Workday makes its readers go slowly
-_LISTED = 2 * DAY  # what a list of jobs has shown is as good as reading the board
+# Every run reads every board of its systems, as many as its time allows. A board read this recently is left out: it
+# was read in this same round by another bot (the companies bot reads the boards its file names, of every system).
+AGAIN = HOUR
 _SEEN_AGAIN = 6 * HOUR  # a job seen again sooner than this is not written again
 _TRIES = 3  # a save that two runs collide on is tried this often
 
@@ -343,20 +342,15 @@ class Store:
             )
 
     def leads(self, system: str) -> list[Lead]:
-        """The boards of one system to read now: those with jobs in the field, then the most promising, then the longest unread."""
+        """The boards of one system to read now, in strict turns: the never read first (most promising first), then
+        the longest unread. A board comes up again only once every other board of its system has been read since,
+        and a run that cannot read them all leaves the rest at the front for the next one. Those read within the
+        hour are left out."""
         rows = self.db.execute(
-            """WITH known AS (
-                   SELECT b.*, r.at, r.tag,
-                          EXISTS (SELECT 1 FROM jobs j WHERE j.origin = b.origin AND j.fits AND j.closed IS NULL) AS fruitful
-                   FROM boards b LEFT JOIN reads r USING (origin) WHERE b.system = %(system)s)
-               SELECT * FROM known WHERE CASE
-                   WHEN at IS NULL THEN interest > 0 OR %(now)s - seen > %(listed)s
-                   WHEN system = 'workday' THEN %(now)s - at > CASE WHEN fruitful THEN %(daily)s ELSE %(workday)s END
-                   -- Only large employers use Oracle.
-                   ELSE %(now)s - at > CASE WHEN fruitful THEN %(fruitful)s WHEN seen > 0 OR system = 'oracle' THEN %(daily)s ELSE %(seldom)s END
-                   END
-               ORDER BY fruitful DESC, CASE WHEN at IS NULL THEN interest ELSE 0 END DESC, at NULLS FIRST, origin""",
-            {"system": system, "now": time.time(), "listed": _LISTED, "daily": DAILY, "workday": _WORKDAY, "fruitful": _FRUITFUL, "seldom": _SELDOM},
+            """SELECT b.*, r.at, r.tag FROM boards b LEFT JOIN reads r USING (origin)
+               WHERE b.system = %(system)s AND (r.at IS NULL OR r.at < %(again)s)
+               ORDER BY r.at NULLS FIRST, b.interest DESC, b.origin""",
+            {"system": system, "again": time.time() - AGAIN},
         )
         return [Lead(Board(system, r["slug"], r["host"]), r["company"], r["interest"], r["seen"], r["tag"] or "", r["at"] or 0) for r in rows]
 
