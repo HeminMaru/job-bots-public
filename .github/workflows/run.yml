@@ -1,48 +1,56 @@
 # Runs the bots on GitHub. This repository is public, so the runs cost no minutes; what to look for (bots.toml) and the
 # extra companies (companies.txt) stay in the private repository HeminMaru/job-bots, fetched with a read-only key.
 #
-# Each job board has a bot of its own, in a GitHub job of its own, all at the same time: a slow board never holds up
-# the others, and one that fails stops only itself. Workday, the slowest by far (it makes readers go slowly), is split in
-# parts, each reading its own share of the boards; the plan job decides how many. "upkeep" does what all share: deletes jobs past the age limit,
-# opens descriptions earlier runs could not, checks which jobs closed and follows job-board links to the employer.
+# The bots work in rounds, one round at a time. In a round, each job board has a bot of its own, in a GitHub job of its
+# own: a slow board never holds up the others, and one that fails stops only itself. The plan job decides when the
+# next round starts and what it holds (jobbots/plan.py): rounds come as often as the database's free monthly allowance
+# lasts; the bots that take longest start first, the quick ones fill the slots as they come free, and a bot that would
+# end the round last (Workday most of all) is split in parts, each reading its own share. "upkeep" does what all share:
+# deletes jobs past the age limit, opens descriptions earlier runs could not, checks which jobs closed and follows
+# job-board links to the employer.
 # Once a server runs the bots, turn this off: gh workflow disable bots
-# Every run, also one that does nothing or fails, is kept 90 days in the database's run_log table: what each bot read,
-# found new, failed or was refused on, left for lack of time, and how far each system's boards are in their turns.
-# To see it, with DATABASE_URL set: python -m jobbots --history 7
+# Every run, also one that does nothing or fails, and every plan, is kept 90 days in the database's run_log table: what
+# each bot read, found new, failed or was refused on, left for lack of time, the bytes the database sent it, and how
+# far each system's boards are in their turns. To see it, with DATABASE_URL set: python -m jobbots --history 7
+# When Neon's console shows this month's use of the database, the plan can count on from it (bytes sent, CU-seconds):
+# python -m jobbots --neon-usage 4165712523,56113
 name: bots
 on:
   workflow_dispatch:
   schedule:
-    # Every hour, though each bot only works if its last run began 3 hours 45 minutes ago or more (--gap): so a bot
-    # works about every 4 hours, and when GitHub starts a timed run late or skips one, the next hour makes it up.
+    # Every hour: while a round is going, the next timed run waits for it, then plans the next round at once; a run
+    # that finds no round due starts none. When GitHub starts a timed run late or skips one, the next makes it up.
     - cron: "17 * * * *"  # (UTC; if timed runs stop altogether, a push that changes this file makes GitHub read it again)
 permissions:
   contents: read
+# One round at a time. A run that comes while one is going waits for it; a newer one takes the place of one waiting.
+concurrency:
+  group: rounds
+  cancel-in-progress: false
 jobs:
   plan:
-    # Which jobs to start, and in what order (jobbots/plan.py): the bots that took longest lately first, and Workday in
-    # as many parts as make the round end soonest, using the slots the quick bots leave empty later in the round.
+    # When the next round is due, it waits for it (up to 5 hours, away from the database), then gives its jobs.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 330
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
       - id: plan
-        run: echo "matrix=$(python -m jobbots --plan)" >> "$GITHUB_OUTPUT"
+        run: python -m jobbots --plan >> "$GITHUB_OUTPUT"
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
   bot:
     name: ${{ matrix.bot }}${{ matrix.part && format(' {0}', matrix.part) || '' }}
     needs: plan
+    if: needs.plan.outputs.count != '0'
     runs-on: ubuntu-latest
-    # Each bot works for as long as it has work, up to GitHub's limit of 6 hours a job. A bot whose last run is still
-    # going waits for it (a newer turn takes the place of one already waiting), while the other bots go ahead. The
-    # parts of Workday are numbered, not named: their number may change from one round to the next.
-    concurrency: bot-${{ matrix.bot }}${{ matrix.part && format('-{0}', matrix.part) || '' }}
+    # Each bot works until its work is done, or for the time the plan gives it (matrix.within); what is left waits for
+    # the next round. The parts of a bot are numbered, not named: their number may change from one round to the next.
     timeout-minutes: 360
     strategy:
       fail-fast: false  # one board's trouble stops no other
@@ -64,10 +72,10 @@ jobs:
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
       # --public-log: anyone can read these logs, so they name no company or site; the notes stay in the database.
-      # --within: stops in time to save before GitHub's 6 hours. --gap: see the schedule above.
+      # --gap: a bot that began a run in the last 10 minutes (in another round) does nothing.
       - run: >-
           python -u -m jobbots --bot ${{ matrix.bot }} ${{ matrix.part && format('--part {0}', matrix.part) || '' }}
-          --within 340m --gap 225m --public-log
+          --within ${{ matrix.within }} --gap 10m --public-log
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}

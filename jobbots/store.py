@@ -203,11 +203,14 @@ def _run_name(bots: Iterable[str], part: str) -> str:
 class Store:
     """Used from one thread only. Each method is one transaction."""
 
-    def __init__(self, url: str, today: date, scope: Scope | None = None, version: str = "") -> None:
+    def __init__(self, url: str, today: date, scope: Scope | None = None, version: str = "",
+                 read: Callable[[str, str, str], dict] | None = None) -> None:
         """`version`: of the rules that work out what a description says (reading.VERSION). A job worked out by older
-        rules is read again, after the jobs not read at all, since its text is not kept."""
+        rules is read again, after the jobs not read at all, since its text is not kept. `read` (reading.read): works
+        out each description as it is saved, so that its text is never sent back by the database (see digest)."""
         self.scope = scope or Scope()
         self.version = version
+        self.read = read
         self.oldest = (today - timedelta(days=self.scope.skip_days)).isoformat() if self.scope.skip_days else ""
         self.today = today
         self.last_save = Saved()
@@ -253,8 +256,13 @@ class Store:
     def _writing(self) -> Iterator[None]:
         """A transaction that waits its turn among the writes that touch many jobs (see SAVE_LOCK)."""
         with self.db.transaction():
-            self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))
+            self._turn()
             yield
+
+    def _turn(self) -> None:
+        """Wait, in a transaction, for its turn among the writes that touch many jobs (see SAVE_LOCK); it lasts until
+        the transaction ends."""
+        self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))
 
     def _mark_titles(self) -> None:
         """When the field changes, look again at every saved job, and read again the lists that depend on titles."""
@@ -302,8 +310,9 @@ class Store:
                             ([r["id"] for r in best.values()], list(best)))
             self.keep_note("companies", rule)
 
-    def _company_ids(self, names: set[str]) -> dict[str, int]:
-        """The company that each name stands for. New ones are added, and a neater spelling replaces a name."""
+    def _company_ids(self, names: set[str], renames: list[tuple[int, str]] | None = None) -> dict[str, int]:
+        """The company that each name stands for. New ones are added, and a neater spelling replaces a name: at once,
+        or, given `renames`, later, by the caller (_rename), in its turn to change jobs."""
         spelled = {name: " ".join(html.unescape(_clean(name)).split()) for name in names}
         best: dict[str, str] = {}
         for name in sorted(spelled.values()):
@@ -318,9 +327,16 @@ class Store:
             ids |= {r["key"]: r["id"] for r in self.db.execute("SELECT id, key FROM companies WHERE key = ANY(%s)", (new,))}
         for key, row in known.items():
             if neatness(best[key]) > neatness(row["name"]):
-                self.db.execute("UPDATE companies SET name = %s WHERE id = %s", (best[key], row["id"]))
-                self.db.execute("UPDATE jobs SET changed = extract(epoch FROM clock_timestamp()) WHERE company_id = %s AND fits", (row["id"],))
+                if renames is None:
+                    self._rename(row["id"], best[key])
+                else:
+                    renames.append((row["id"], best[key]))
         return {name: ids[company_key(tidy)] for name, tidy in spelled.items()}
+
+    def _rename(self, company: int, name: str) -> None:
+        """Give a company a neater name; the portal sees its jobs as changed."""
+        self.db.execute("UPDATE companies SET name = %s WHERE id = %s", (name, company))
+        self.db.execute("UPDATE jobs SET changed = extract(epoch FROM clock_timestamp()) WHERE company_id = %s AND fits", (company,))
 
     def close(self) -> None:
         self.db.close()
@@ -561,11 +577,14 @@ class Store:
         raise AssertionError("not reached")
 
     def _save(self, origin: str, found: Found, back: bool, now: float, before: Read, since: str) -> int:
-        """`save`, in one transaction: all of it is saved, or none."""
+        """`save`, in one transaction: all of it is saved, or none. Only the statements that change jobs wait their
+        turn (SAVE_LOCK): a list is made ready in the database first, while other runs save theirs, since every bot
+        of every job shares that turn."""
         new = 0
-        with self._writing():
+        with self.db.transaction():
             if found.jobs is None:
                 if found.full:
+                    self._turn()
                     self.db.execute("UPDATE jobs SET last_seen = %s WHERE origin = %s AND closed IS NULL AND last_seen < %s",
                                     (now, origin, now - _SEEN_AGAIN))
             else:
@@ -588,8 +607,9 @@ class Store:
             return 0
         self.db.execute("""CREATE TEMP TABLE incoming (job_url TEXT, title TEXT, company_id INTEGER, location TEXT, posted TEXT, posted_at FLOAT8,
                            fits BOOLEAN, apply_url TEXT, source TEXT, detail_url TEXT, description TEXT, seen FLOAT8, sure BOOLEAN, old BOOLEAN,
-                           key UUID PRIMARY KEY GENERATED ALWAYS AS (md5(job_url)::uuid) STORED) ON COMMIT DROP""")
-        companies = self._company_ids({j.company for j in one.values()})
+                           reading TEXT, key UUID PRIMARY KEY GENERATED ALWAYS AS (md5(job_url)::uuid) STORED) ON COMMIT DROP""")
+        renames: list[tuple[int, str]] = []
+        companies = self._company_ids({j.company for j in one.values()}, renames)
         with self.db.cursor().copy("COPY incoming FROM STDIN") as copy:
             for j in one.values():
                 title = _clean(" ".join(html.unescape(j.title).split()))
@@ -601,21 +621,29 @@ class Store:
                 copy.write_row((
                     link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
                     _clean(j.detail_url), _clean(plain(j.text)) if j.text else None, j.seen or now,
-                    j.direct and j.seen is None, bool(day) and day[:10] < self.oldest))
+                    j.direct and j.seen is None, bool(day) and day[:10] < self.oldest, None))
         # Jobs past the age limit or elsewhere, which are not saved again: the database knows them, no run needs to.
         self.db.execute("DELETE FROM incoming i USING too_old t WHERE t.job_url = i.job_url")
+        if self.read:
+            self._work_out(one)
         self.db.execute("ANALYZE incoming")
+        # Only now, with the list ready, wait for the turn to change jobs (other runs save meanwhile).
+        self._turn()
+        for company, name in renames:
+            self._rename(company, name)
         # An employer's own date shows that a list had it wrong.
         self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
         self.db.execute("UPDATE jobs SET last_seen = i.seen, closed = NULL FROM incoming i WHERE i.old AND md5(jobs.job_url)::uuid = i.key")
         # A job keeps its first date, and its place once the description has been read.
         counted = self.db.execute(
             """WITH saved AS (
-                INSERT INTO jobs (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, origin, detail_url, description, first_seen, last_seen)
+                INSERT INTO jobs (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, origin, detail_url, description,
+                                  first_seen, last_seen, reading, reading_version)
                 SELECT * FROM (
                     SELECT i.job_url, i.title, i.company_id, i.location,
                            CASE WHEN i.posted = '' AND k.job_url IS NULL THEN %(since)s ELSE i.posted END AS posted, i.posted_at,
-                           i.fits, i.apply_url, i.source, %(origin)s, i.detail_url, i.description, %(now)s::float8, i.seen
+                           i.fits, i.apply_url, i.source, %(origin)s, i.detail_url, CASE WHEN i.reading IS NULL THEN i.description ELSE '' END,
+                           %(now)s::float8, i.seen, i.reading::jsonb, CASE WHEN i.reading IS NOT NULL THEN %(version)s END
                     FROM incoming i LEFT JOIN jobs k ON md5(k.job_url)::uuid = i.key WHERE NOT i.old ORDER BY i.key) x
                 WHERE posted = '' OR left(posted, 10) >= %(oldest)s
                 ON CONFLICT ((md5(job_url)::uuid)) DO UPDATE SET title = excluded.title, fits = excluded.fits,
@@ -625,7 +653,12 @@ class Store:
                              THEN excluded.posted ELSE jobs.posted END,
                     posted_at = coalesce(jobs.posted_at, excluded.posted_at),
                     description = CASE WHEN jobs.reading_version = %(version)s THEN jobs.description  -- worked out already
+                                       WHEN excluded.reading IS NOT NULL AND coalesce(jobs.description, '') = '' THEN ''  -- just now
                                        ELSE coalesce(nullif(jobs.description, ''), excluded.description, jobs.description) END,
+                    reading = CASE WHEN jobs.reading_version IS DISTINCT FROM %(version)s AND excluded.reading IS NOT NULL
+                                        AND coalesce(jobs.description, '') = '' THEN excluded.reading ELSE jobs.reading END,
+                    reading_version = CASE WHEN jobs.reading_version IS DISTINCT FROM %(version)s AND excluded.reading IS NOT NULL
+                                           AND coalesce(jobs.description, '') = '' THEN excluded.reading_version ELSE jobs.reading_version END,
                     apply_url = excluded.apply_url, origin = excluded.origin, detail_url = excluded.detail_url,
                     closed = CASE WHEN excluded.last_seen > jobs.last_seen THEN NULL ELSE jobs.closed END,
                     last_seen = greatest(jobs.last_seen, excluded.last_seen)
@@ -646,6 +679,24 @@ class Store:
         self.last_save = Saved(len(one), new, counted["fits"], closed)
         self.db.execute("DROP TABLE incoming")
         return new
+
+    def _work_out(self, one: dict[str, Job]) -> None:
+        """Work out what the descriptions of a list say, here, for the jobs that need it (new, or worked out by older
+        rules): the database sends back only their links, not their text."""
+        due = self.db.execute(
+            """SELECT i.job_url FROM incoming i LEFT JOIN jobs k ON md5(k.job_url)::uuid = i.key
+               WHERE i.description IS NOT NULL AND NOT i.old
+                 AND (k.id IS NULL OR (coalesce(k.description, '') = '' AND k.reading_version IS DISTINCT FROM %s))""",
+            (self.version,)).fetchall()
+        links, readings = [], []
+        for r in due:
+            j = one[r["job_url"]]
+            title = _clean(" ".join(html.unescape(j.title).split()))
+            links.append(r["job_url"])
+            readings.append(json.dumps(self.read(title, _clean(j.location), _clean(plain(j.text)))))
+        if links:
+            self.db.execute("UPDATE incoming SET reading = x.reading FROM unnest(%s::text[], %s::text[]) x(link, reading) WHERE job_url = x.link",
+                            (links, readings))
 
     def _jobs(self, where: str, *values: object, every: bool = False) -> list[Job]:
         """Open jobs in the field (every open job with `every`) that meet `where`."""
@@ -673,10 +724,15 @@ class Store:
                 self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
                 self.db.execute(f"DELETE FROM jobs WHERE {_AT}", (job.job_url,))
             company = self._company_ids({job.company})[job.company]
+            text, location = _clean(job.text), _clean(job.location)
+            # Worked out here, so that the text never has to come back from the database (see digest).
+            reading = json.dumps(self.read(job.title, location, text)) if self.read and text else None
             self.db.execute(
                 f"""UPDATE jobs SET description = %s, company_id = %s, location = %s, posted = %s, last_seen = %s,
-                       posted_at = CASE WHEN posted = %s THEN coalesce(posted_at, %s) ELSE %s END WHERE {_AT}""",
-                (_clean(job.text), company, _clean(job.location), day, time.time(), day, moment, moment, job.job_url),
+                       posted_at = CASE WHEN posted = %s THEN coalesce(posted_at, %s) ELSE %s END,
+                       reading = coalesce(%s::jsonb, reading), reading_version = CASE WHEN %s::text IS NULL THEN reading_version ELSE %s END
+                   WHERE {_AT}""",
+                ("" if reading else text, company, location, day, time.time(), day, moment, moment, reading, reading, self.version, job.job_url),
             )
 
     def to_follow(self, sources: Iterable[str], most: int, part: Part = WHOLE) -> list[Job]:
@@ -722,7 +778,8 @@ class Store:
 
     def digest(self, read: Callable[[str, str, str], dict], version: str) -> int:
         """Work out what each new description says, then forget its text (description becomes ''): only what it says
-        is kept. Jobs worked out by older rules keep those until they close (21 days at most)."""
+        is kept. Jobs worked out by older rules keep those until they close (21 days at most). A store given `read`
+        works out descriptions as it saves them; this is left for the text saved without it, by older runs."""
         done = 0
         while True:
             with self.db.transaction():  # rows another run is working out are left to it (SKIP LOCKED)

@@ -196,6 +196,36 @@ def test_the_upkeep_parts_share_the_postings(opened):
     assert all(shares)
 
 
+def test_descriptions_are_worked_out_as_they_are_saved(url, clock):
+    """A store given the reading rules works out each description as it saves it, so that the database never has to
+    send the text back. Only jobs that need it are worked out: new ones, or those worked out by older rules."""
+    worked = []
+
+    def read(title, location, text):
+        worked.append(title)
+        return {"words": len(text.split())}
+
+    today = date.fromisoformat(clock.ago(0))
+    store = Store(url, today, SECURITY, "v1", read)
+    listed = Found([job(1, posted=clock.ago(1), text="<p>Ten years of NIST</p>"), job(2, posted=clock.ago(1))])
+    store.save("x", listed)
+    rows = store.db.execute("SELECT job_url, description, reading, reading_version FROM jobs ORDER BY job_url").fetchall()
+    assert [(r["description"], r["reading"], r["reading_version"]) for r in rows] == [("", {"words": 4}, "v1"), (None, None, None)]
+    clock.later(hours=1.1)
+    store.save("x", listed)
+    assert worked == ["Security Analyst"]  # known, and worked out by these rules
+    assert store.digest(read, "v1") == 0
+    newer = Store(url, today, SECURITY, "v2", read)
+    newer.save("x", listed)
+    assert worked == ["Security Analyst"] * 2
+    assert newer.db.execute("SELECT reading_version FROM jobs WHERE reading IS NOT NULL").fetchall() == [{"reading_version": "v2"}]
+    # A posting opened later is worked out at once too.
+    (unread,) = newer.unread()
+    newer.described(Job(unread.title, "Acme", "Austin, TX", unread.apply_url, unread.job_url, "lever", clock.ago(1), text="Two words"))
+    assert newer.db.execute("SELECT description, reading FROM jobs WHERE job_url = %s", (unread.job_url,)).fetchone() == {
+        "description": "", "reading": {"words": 2}}
+
+
 def test_oracle_boards_are_read_daily(opened, clock):
     store = opened()
     store.add_leads([board("CX_1", "oracle")])

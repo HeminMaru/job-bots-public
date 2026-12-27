@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import json
 import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -15,7 +17,7 @@ import psycopg
 
 from .bots import BOARD_BOTS, EVERY, SPLITTABLE, UPKEEP, WHOLE, Part, place_of
 from .gather import Run
-from .plan import matrix
+from . import plan
 from .reading import VERSION, read
 from .scope import Scope, load_scope
 from .store import GONE_DAYS, Store, received
@@ -67,7 +69,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         # job's own cut-off (which would say nothing).
         faulthandler.dump_traceback_later(within + 300, exit=True)
     step("connecting to the database")
-    store = Store(url, date.today(), scope, VERSION)
+    store = Store(url, date.today(), scope, VERSION, read)
     begun, work = time.time(), None
     # With the bytes the database sent this run: Neon's free plan sends 5 GB a month (see plan.py).
     log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, {**(stats or _github()), "db_bytes": received()})  # noqa: E731
@@ -188,17 +190,64 @@ def print_stats(stats: dict) -> None:
               f"{t['read_24h']:,} in 24 hours, the longest unread {t['oldest_hours'] or 0:.0f} hours ago")
 
 
-def round_plan(url: str) -> str:
-    """The round's job matrix (plan.py), from how long the bots took lately; the first guesses if that is unknown."""
+def plan_round(url: str, sleep: Callable[[float], None] = time.sleep) -> None:
+    """The next round, for GitHub (plan.py), as lines for $GITHUB_OUTPUT: matrix= (its jobs) and count= (how many;
+    0 for none now). A round due within plan.LONGEST_WAIT is waited for, away from the database, which can sleep
+    meanwhile. Every plan goes into the run log, as the "plan" bot."""
+    began = time.time()
     try:
         store = Store(url, date.today())
-        try:
-            return matrix(store.durations())
-        finally:
-            store.close()
     except (psycopg.Error, ValueError) as error:
-        print(f"the run log cannot be read ({type(error).__name__}), so the first guesses are used", file=sys.stderr)
-        return matrix(None)
+        _planned([], f"no round: the database cannot be reached ({type(error).__name__})")
+        return
+    try:
+        usage = plan.month_usage(store, began)
+        gap = usage.gap()
+        last = float((store.note("round") or {}).get("began", 0))
+        wait = 0.0 if gap is None else max(0.0, last + gap * 60 - began)
+        facts = {**_github(), "gap_minutes": gap and round(gap), "wait_minutes": round(wait / 60), "usage": usage.__dict__}
+        if gap is None or wait > plan.LONGEST_WAIT * 60:
+            why = ("no round: this month's database allowance is used up" if gap is None else
+                   f"no round: the next is due in {wait / 3600:.1f} hours, so that the month's database allowance lasts")
+            store.keep_log({"plan"}, "", began, "waiting", {**facts, "db_bytes": received()})
+            _planned([], why)
+            return
+        runs, last_runs = store.durations(), store.last_runs()
+    finally:
+        store.close()
+    if wait:
+        print(f"the round is due in {wait / 60:.0f} minutes; waiting for it", file=sys.stderr, flush=True)
+        sleep(wait)
+    start = time.time()
+    due = plan.due(last_runs, start)
+    jobs, minutes = plan.matrix({bot: m for bot, m in plan.expected(runs).items() if bot in due})
+    store = Store(url, date.today())
+    try:
+        store.keep_note("round", {"began": start, "jobs": len(jobs), "expected_minutes": round(minutes), **_github()})
+        store.keep_log({"plan"}, "", began, "round", {**facts, "jobs": len(jobs), "expected_minutes": round(minutes), "db_bytes": received()})
+    finally:
+        store.close()
+    _planned(jobs, f"a round of {len(jobs)} jobs, expected to take {minutes:.0f} minutes; rounds start {gap:.0f} minutes apart or more")
+
+
+def _planned(jobs: list[dict[str, str]], why: str) -> None:
+    """Print a plan for GitHub's outputs, and why, for people. With no jobs, a matrix GitHub accepts (for a job it skips)."""
+    print(why, file=sys.stderr, flush=True)
+    print(f"matrix={json.dumps({'include': jobs or [{'bot': 'none'}]})}")
+    print(f"count={len(jobs)}", flush=True)
+
+
+def keep_usage(url: str, figures: str) -> None:
+    """Keep this month's use of the database as Neon shows it (data transfer in bytes, compute in CU-seconds), so that
+    the plan counts on from there instead of guessing what the run log does not see."""
+    sent, compute = (float(x) for x in figures.split(","))
+    store = Store(url, date.today())
+    try:
+        now = time.time()
+        store.keep_note("neon_usage", {"month": time.strftime("%Y-%m", time.gmtime(now)), "at": now, "bytes": sent, "cu_hours": compute / 3600})
+    finally:
+        store.close()
+    print(f"kept: {sent / 1e9:.2f} GB sent and {compute / 3600:.1f} CU-hours used this month")
 
 
 def history(url: str, days: float) -> None:
@@ -221,6 +270,10 @@ def history(url: str, days: float) -> None:
         done = [r for r in rs if r["outcome"] == "done"]
         total = lambda what: sum(c.get(what, 0) for r in done for c in r["stats"].get("places", {}).values())  # noqa: E731
         minutes = sum(r["ended"] - r["began"] for r in done) / 60 / max(len(done), 1)
+        if name == "plan":  # the rounds planned, and the times it found none due
+            waits = sum(r["outcome"] == "waiting" for r in rs)
+            print(f"{name:20}{len(rs) - waits:>6}{waits:>8}   (rounds planned; skipped: none due yet)")
+            continue
         print(f"{name:20}{len(done):>6}{sum(r['outcome'] == 'not needed' for r in rs):>8}{sum(r['outcome'] == 'busy' for r in rs):>6}"
               f"{sum(r['outcome'].startswith('failed') for r in rs):>7}{minutes:>8.0f}{total('read'):>9,}{total('refused'):>8,}"
               f"{total('left'):>8,}{total('new'):>8,}{total('new_fits'):>9,}")
@@ -244,7 +297,10 @@ def main(argv: list[str] | None = None) -> int:
                         "while other runs do the others (company-board bots and the upkeep only)")
     parser.add_argument("--gap", type=seconds, default=0, metavar="TIME", help="do nothing if the same bots began a run less than this long ago, "
                         "such as 3h45m; for a schedule that tries more often than it needs to, so that a skipped turn is made up soon")
-    parser.add_argument("--plan", action="store_true", help="print the round's jobs for GitHub (longest first, Workday in parts) and stop")
+    parser.add_argument("--plan", action="store_true", help="plan the next round for GitHub (when it is due, its jobs the longest first, the "
+                        "longest in parts), print it as lines for $GITHUB_OUTPUT and stop")
+    parser.add_argument("--neon-usage", metavar="BYTES,CU_SECONDS", help="keep this month's data transfer and compute as Neon shows them "
+                        "(neon projects get), for the plan, and stop")
     parser.add_argument("--history", type=float, metavar="DAYS", help="show the run log of the last DAYS days and stop")
     parser.add_argument("--public-log", action="store_true", help="name no company or site in the log, only count the notes (for a public repository)")
     parser.add_argument("--scope", type=Path, default=HERE / "bots.toml", help="what to look for (default: bots.toml)")
@@ -252,10 +308,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     url = os.environ.get("DATABASE_URL", "")
     if args.plan:
-        print(round_plan(url))
+        plan_round(url)
         return 0
     if not url:
         parser.error("set DATABASE_URL to the address of the Postgres database")
+    if args.neon_usage:
+        keep_usage(url, args.neon_usage)
+        return 0
     if args.history:
         history(url, args.history)
         return 0
