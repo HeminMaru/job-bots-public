@@ -755,17 +755,18 @@ class Store:
         them. The newest first, and at most `most`, so that a run asks for no more than it can get through. Of all
         lists, only this part's jobs.
 
-        Only what reading a posting needs comes back (Neon's free plan sends 5 GB a month): not the apply link, which
-        reading a posting never uses (read_description: the posting's own address, or else the job's)."""
+        Only what working with a posting needs comes back (Neon's free plan sends 5 GB a month): its apply link and
+        addresses, not its dates."""
         due = "(description IS NULL OR (description = '' AND reading IS NOT NULL AND reading_version IS DISTINCT FROM %s))"
         where = f"{due} AND origin = %s" if origin else f"{due} AND %s = ''"
         mine, values = part.where("job_url")
         rows = self.db.execute(
-            f"""SELECT title, companies.name AS company, location, job_url, source, posted, detail_url
+            f"""SELECT title, companies.name AS company, location, coalesce(apply_url, job_url) AS apply_url, job_url, source,
+                       posted, detail_url
                 FROM jobs JOIN companies ON companies.id = company_id
                 WHERE closed IS NULL AND {where} AND {mine} ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s""",
             (self.version, origin, *values, most))
-        return [Job(r["title"], r["company"], r["location"], r["job_url"], r["job_url"], r["source"],
+        return [Job(r["title"], r["company"], r["location"], r["apply_url"], r["job_url"], r["source"],
                     r["posted"], detail_url=r["detail_url"]) for r in rows]
 
     def described(self, job: Job) -> None:
