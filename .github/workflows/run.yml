@@ -3,7 +3,7 @@
 #
 # Each job board has a bot of its own, in a GitHub job of its own, all at the same time: a slow board never holds up
 # the others, and one that fails stops only itself. Workday, the slowest by far (it makes readers go slowly), is split in
-# 8 parts, each reading its own eighth of the boards, so that all of them are read in about 2 hours. "upkeep" does what all share: deletes jobs past the age limit,
+# parts, each reading its own share of the boards; the plan job decides how many. "upkeep" does what all share: deletes jobs past the age limit,
 # opens descriptions earlier runs could not, checks which jobs closed and follows job-board links to the employer.
 # Once a server runs the bots, turn this off: gh workflow disable bots
 # Every run, also one that does nothing or fails, is kept 90 days in the database's run_log table: what each bot read,
@@ -19,27 +19,34 @@ on:
 permissions:
   contents: read
 jobs:
+  plan:
+    # Which jobs to start, and in what order (jobbots/plan.py): the bots that took longest lately first, and Workday in
+    # as many parts as make the round end soonest, using the slots the quick bots leave empty later in the round.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements.txt
+      - id: plan
+        run: echo "matrix=$(python -m jobbots --plan)" >> "$GITHUB_OUTPUT"
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
   bot:
     name: ${{ matrix.bot }}${{ matrix.part && format(' {0}', matrix.part) || '' }}
+    needs: plan
     runs-on: ubuntu-latest
     # Each bot works for as long as it has work, up to GitHub's limit of 6 hours a job. A bot whose last run is still
-    # going waits for it (a newer turn takes the place of one already waiting), while the other bots go ahead.
+    # going waits for it (a newer turn takes the place of one already waiting), while the other bots go ahead. The
+    # parts of Workday are numbered, not named: their number may change from one round to the next.
     concurrency: bot-${{ matrix.bot }}${{ matrix.part && format('-{0}', matrix.part) || '' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false  # one board's trouble stops no other
-      matrix:
-        bot: [greenhouse, lever, ashby, workable, smartrecruiters, bamboohr, paylocity, oracle, opendata, boardlists, newgrad,
-              nlx, isaca, amazon, jazzhr, himalayas, jobicy, google, companies, upkeep]
-        include:
-          - {bot: workday, part: 1/8}
-          - {bot: workday, part: 2/8}
-          - {bot: workday, part: 3/8}
-          - {bot: workday, part: 4/8}
-          - {bot: workday, part: 5/8}
-          - {bot: workday, part: 6/8}
-          - {bot: workday, part: 7/8}
-          - {bot: workday, part: 8/8}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: settings from the private repository

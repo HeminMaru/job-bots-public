@@ -215,10 +215,16 @@ class Store:
         sql = "SELECT pg_try_advisory_lock(%s, %s) AS mine"
         return {name for name in sorted(team) if self.db.execute(sql, (_BOT_LOCKS, number[name])).fetchone()["mine"]}
 
-    def last_began(self, bots: Iterable[str], part: str = "") -> float:
-        """When the latest run of these bots (this part of them) began, or 0."""
-        run = self.note(_run_name(bots, part))
-        return run["began"] if run else 0.0
+    def last_began(self, bots: Iterable[str], part: str = "", round_id: str = "") -> float:
+        """When the latest run of these bots began, or 0. For a part, the latest of any part of them: the number of
+        parts may change from one round to the next (plan.py), while together they read all the boards each time.
+        Parts of the same round (`round_id`, GitHub's run) do not count: one may wait for a slot while others are done."""
+        whole = _run_name(bots, "")
+        row = self.db.execute(
+            """SELECT max((value->>'began')::float8) AS began FROM notes
+               WHERE (name = %s OR (%s AND name LIKE %s)) AND (%s = '' OR coalesce(value->>'round', '') != %s)""",
+            (whole, bool(part), whole + " %/%", round_id, round_id)).fetchone()
+        return row["began"] or 0.0
 
     @contextmanager
     def _writing(self) -> Iterator[None]:
@@ -332,6 +338,15 @@ class Store:
     def run_log(self, days: float) -> list[dict]:
         """The runs of the last few days, oldest first."""
         return self.db.execute("SELECT * FROM run_log WHERE began > %s ORDER BY began", (time.time() - days * DAY,)).fetchall()
+
+    def durations(self) -> list[dict]:
+        """How long the latest finished runs of each bot (or part) took, the newest first: a few rows for each, kept
+        small, since the round's plan asks for them every hour (see plan.py)."""
+        return self.db.execute(
+            """SELECT bots, part, seconds FROM (
+                   SELECT bots, part, ended - began AS seconds, row_number() OVER (PARTITION BY bots ORDER BY began DESC) AS n
+                   FROM run_log WHERE outcome = 'done' AND began > %s) x
+               WHERE n <= 40 ORDER BY bots, n""", (time.time() - 14 * DAY,)).fetchall()
 
     def turns(self, systems: Iterable[str]) -> dict[str, dict]:
         """How far each system's boards are in their turns: known, never read, read in the last 4 and 24 hours, and how

@@ -535,8 +535,22 @@ def test_a_run_too_soon_after_the_last_does_nothing(site, url, capsys):
     assert "not needed" not in capsys.readouterr().out
     assert cli.run(url, scope, [], {"companies"}, gap=3600) == 0
     assert "so this one is not needed" in capsys.readouterr().out
-    assert cli.run(url, scope, [], {"companies"}, gap=3600, part=Part(1, 2)) == 0  # each part keeps its own turn
+    assert cli.run(url, scope, [], {"workday"}, gap=3600, part=Part(1, 2)) == 0
     assert "not needed" not in capsys.readouterr().out
+    assert cli.run(url, scope, [], {"workday"}, gap=3600, part=Part(3, 4)) == 0  # a part of another split: too soon too
+    assert "not needed" in capsys.readouterr().out
+
+
+def test_parts_of_one_round_never_hold_each_other_back(site, url, capsys, monkeypatch):
+    """A part that waited for a slot still works, though other parts of its round are done already."""
+    scope = Scope(titles=["security"])
+    monkeypatch.setenv("GITHUB_RUN_ID", "41")
+    assert cli.run(url, scope, [], {"workday"}, gap=3600, part=Part(1, 2)) == 0
+    assert cli.run(url, scope, [], {"workday"}, gap=3600, part=Part(2, 2)) == 0
+    assert "not needed" not in capsys.readouterr().out
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")  # the next hour's try
+    assert cli.run(url, scope, [], {"workday"}, gap=3600, part=Part(2, 2)) == 0
+    assert "not needed" in capsys.readouterr().out
 
 
 def test_only_company_board_bots_can_be_split():

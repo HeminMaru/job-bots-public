@@ -15,6 +15,7 @@ import psycopg
 
 from .bots import BOARD_BOTS, EVERY, UPKEEP, WHOLE, Part, place_of
 from .gather import Run
+from .plan import matrix
 from .reading import VERSION, read
 from .scope import Scope, load_scope
 from .store import GONE_DAYS, Store
@@ -77,7 +78,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             log("busy")
             return 2
         team = mine
-        if gap and (ago := time.time() - store.last_began(team, str(part))) < gap:
+        if gap and (ago := time.time() - store.last_began(team, str(part), os.environ.get("GITHUB_RUN_ID", ""))) < gap:
             print(f"the last run began {ago / 60:.0f} minutes ago, so this one is not needed", flush=True)
             log("not needed")
             return 0
@@ -116,7 +117,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             place = totals.setdefault(place_of(source), [0, 0])
             place[0], place[1] = place[0] + counts[0], place[1] + counts[1]
         megabytes, limit = store.size() // 2**20, store.limit() // 2**20
-        store.keep_run(team, {"began": begun, "ended": time.time(), "problems": notes, "places": totals, "megabytes": megabytes}, str(part))
+        store.keep_run(team, {"round": os.environ.get("GITHUB_RUN_ID", ""), "began": begun, "ended": time.time(), "problems": notes, "places": totals, "megabytes": megabytes}, str(part))
         stats = run_stats(work, store, team, notes, megabytes)
         log("done", stats)
         print_stats(stats)
@@ -186,6 +187,19 @@ def print_stats(stats: dict) -> None:
               f"{t['read_24h']:,} in 24 hours, the longest unread {t['oldest_hours'] or 0:.0f} hours ago")
 
 
+def round_plan(url: str) -> str:
+    """The round's job matrix (plan.py), from how long the bots took lately; the first guesses if that is unknown."""
+    try:
+        store = Store(url, date.today())
+        try:
+            return matrix(store.durations())
+        finally:
+            store.close()
+    except (psycopg.Error, ValueError) as error:
+        print(f"the run log cannot be read ({type(error).__name__}), so the first guesses are used", file=sys.stderr)
+        return matrix(None)
+
+
 def history(url: str, days: float) -> None:
     """The run log of the last few days, by bot: how often each ran, did nothing or failed, how long it read, and
     what it found. Then how far each system's boards were in their turns at its latest run."""
@@ -229,12 +243,16 @@ def main(argv: list[str] | None = None) -> int:
                         "while other runs read the others (company-board bots only)")
     parser.add_argument("--gap", type=seconds, default=0, metavar="TIME", help="do nothing if the same bots began a run less than this long ago, "
                         "such as 3h45m; for a schedule that tries more often than it needs to, so that a skipped turn is made up soon")
+    parser.add_argument("--plan", action="store_true", help="print the round's jobs for GitHub (longest first, Workday in parts) and stop")
     parser.add_argument("--history", type=float, metavar="DAYS", help="show the run log of the last DAYS days and stop")
     parser.add_argument("--public-log", action="store_true", help="name no company or site in the log, only count the notes (for a public repository)")
     parser.add_argument("--scope", type=Path, default=HERE / "bots.toml", help="what to look for (default: bots.toml)")
     parser.add_argument("-c", "--companies", type=Path, default=HERE / "companies.txt", help="company names and careers pages (default: companies.txt)")
     args = parser.parse_args(argv)
     url = os.environ.get("DATABASE_URL", "")
+    if args.plan:
+        print(round_plan(url))
+        return 0
     if not url:
         parser.error("set DATABASE_URL to the address of the Postgres database")
     if args.history:
