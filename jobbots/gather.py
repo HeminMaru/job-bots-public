@@ -140,7 +140,7 @@ class Run:
         self._sites: list[tuple[Lead, list[str]]] = []  # Workday sites, each with what to search for
         self._deadline = 0.0
         # Kept in the database, since a hosted run may start on a fresh disk.
-        self._refused = float(store.note("workday_refused", 0))
+        self._refused = float(store.note("workday_refused" + self._mark, 0))  # each part rests only for itself
         if time.time() - self._refused < _WORKDAY_REST:
             rest_workday()
 
@@ -174,7 +174,7 @@ class Run:
     def finish(self) -> None:
         self.crew.stop()
         if workday_blocked() and time.time() - self._refused >= _WORKDAY_REST:
-            self.store.keep_note("workday_refused", time.time())  # all parts rest: they may look like one reader to Workday
+            self.store.keep_note("workday_refused" + self._mark, time.time())
 
     def _due(self, origin: str, seconds: float = DAILY) -> bool:
         return time.time() - self.store.last_read(origin).at > seconds

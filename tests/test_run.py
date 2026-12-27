@@ -582,3 +582,21 @@ def test_every_run_goes_into_the_run_log(site, url, capsys):
     out = capsys.readouterr().out
     assert "6 runs" in out or "5 runs" in out
     assert "companies upkeep" in out and "lever" in out
+
+
+def test_a_workday_part_that_was_turned_away_rests_alone(url, monkeypatch, clock):
+    """After Workday refused one part, only that part rests for a while; the other parts read as usual."""
+    read = []
+    monkeypatch.setattr(gather, "read_lead", lambda lead, *_: read.append(lead.board.host) or Found([]))
+    scope = Scope(titles=["security"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    store.add_leads([Lead(Board("workday", "Ext", f"c{n}.wd1.myworkdayjobs.com"), interest=1) for n in range(40)])
+    store.keep_note("workday_refused 1/2", time.time())
+    for p in (Part(1, 2), Part(2, 2)):
+        boards._workday_blocked.clear()
+        run = Run(scope, [], store, {"workday"}, "", p)
+        run.start()
+        run.crew.run(lambda: None, 60)
+        run.finish()
+        assert boards.workday_blocked() is (p.number == 1)
+    assert read and all(Part(2, 2).holds(Lead(Board("workday", "Ext", h)).origin) for h in read)
