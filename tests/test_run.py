@@ -475,3 +475,27 @@ def test_the_portal_may_list_every_open_job(site):
     assert site.rows("SELECT title, fits FROM listed_jobs ORDER BY title") == [
         {"title": "Head Chef", "fits": False}, {"title": "Security Analyst", "fits": True}]
     assert [r["title"] for r in site.rows("SELECT title FROM open_jobs")] == ["Security Analyst"]  # as before
+
+
+def test_the_workday_bot_on_its_own_works_through_every_due_site(url, monkeypatch, clock):
+    """In a run of its own the Workday bot reads sites for all of its time; sharing a run, only for a short while.
+    One site whose reading goes wrong in any way does not stop the others."""
+    read = []
+
+    def read_lead(lead, *_):
+        read.append(lead.board.host)
+        if lead.board.host.startswith("odd"):
+            raise RuntimeError("an answer nobody expected")
+        return Found([])
+
+    monkeypatch.setattr(gather, "read_lead", read_lead)
+    monkeypatch.setattr(gather, "_WORKDAY_SECONDS", 0)  # sharing a run, no time for them at all
+    scope = Scope(titles=["security"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    hosts = ["odd.wd1.myworkdayjobs.com", "acme.wd1.myworkdayjobs.com", "beta.wd5.myworkdayjobs.com"]
+    store.add_leads([Lead(Board("workday", "Ext", host), interest=1) for host in hosts])
+    run_once(store, scope, {"workday", "greenhouse"})
+    assert read == []
+    store.db.execute("DELETE FROM reads WHERE origin = 'bot workday'")
+    run_once(store, scope, {"workday"})
+    assert sorted(read) == sorted(hosts)

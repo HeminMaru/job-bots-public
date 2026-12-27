@@ -28,8 +28,12 @@ WORKDAY_MAX = 2000  # Workday itself stops counting here
 BROAD_MAX = 40  # results to read for each of a profile's broad searches
 _ORACLE_PAGE = 200  # the most that Oracle gives at once
 
+WORKDAY_COOL = 30  # seconds of quiet after a Workday site turns the bots away, before the next request
+BROAD_REFUSAL = 3  # different Workday sites turning the bots away in one run: Workday itself is, so stop asking
+
 _workday_turn = threading.Lock()
 _workday_blocked = threading.Event()
+_workday_refused: set[str] = set()  # Workday sites that turned the bots away during this run
 
 
 def rest_workday() -> None:
@@ -42,16 +46,24 @@ def workday_blocked() -> bool:
 
 
 def _ask_workday(url: str, body: dict | None = None) -> dict:
-    """One request at a time for all Workday sites, which share one limit."""
+    """One request at a time for all Workday sites, which share one limit. A site that turns the bots away is left
+    alone for the rest of the run (one company may guard its site more than others do); when several different
+    sites do, Workday itself is refusing, and the run asks it nothing more. After each refusal it waits a while."""
+    host = url.split("/")[2]
     with _workday_turn:
         if _workday_blocked.is_set():
-            raise FetchError(f"{url.split('/')[2]} not read: Workday is blocking bots, try later", 429)
+            raise FetchError(f"{host} not read: Workday is blocking bots, try later", 429)
+        if host in _workday_refused:
+            raise FetchError(f"{host} not read: it turned the bots away earlier in this run", 429)
         time.sleep(WORKDAY_PAUSE)
         try:
             return fetch_json(url, body)
         except FetchError as error:
             if "blocking bots" in str(error):
-                _workday_blocked.set()
+                _workday_refused.add(host)
+                if len(_workday_refused) >= BROAD_REFUSAL:
+                    _workday_blocked.set()
+                time.sleep(WORKDAY_COOL)
             raise
 
 

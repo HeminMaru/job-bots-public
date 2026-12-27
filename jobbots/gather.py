@@ -36,9 +36,11 @@ from .store import DAILY, HOUR, Store
 
 GOOGLE = "google:"
 _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of posting
-_WORKDAY_SECONDS = 10 * 60  # spent on newly found Workday sites in each session
+_WORKDAY_SECONDS = 10 * 60  # spent on the other Workday sites when Workday shares a run with other bots
 _WORKDAY_EVERY = 5 * HOUR  # between such sessions
-_WORKDAY_REST = 6 * HOUR  # how long to leave Workday alone after it has refused us
+# How long to leave Workday alone after it refused several sites in a run. Short: the next run is on a new machine,
+# and the rounds are 4 hours apart, so it is mostly for a run started by hand soon after.
+_WORKDAY_REST = 3 * HOUR
 # Every known board on these is read in turn, whatever its jobs: the bots collect the whole job market. A run reads
 # as many as its time allows, the most promising first, and those it has no time for wait for the next run.
 _READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bamboohr", "paylocity", "oracle")
@@ -249,10 +251,13 @@ class Run:
         mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin)]
         random.shuffle(mine)  # so that after a refusal the same ones are not always left
         self._sites = [(x, self.scope.workday_searches or self.scope.titles) for x in mine]
-        if "workday" in self.team and self._due("bot workday", _WORKDAY_EVERY):
+        alone = self.team <= {"workday"}  # the Workday bot in a run of its own (each bot is its own job)
+        if "workday" in self.team and (alone or self._due("bot workday", _WORKDAY_EVERY)):
+            # The other Workday sites, those with jobs in the field and the most promising first (store.leads). On its
+            # own, the bot works through them for all of its run, at Workday's slow pace; sharing a run, for a while.
             quick = self.scope.workday_quick or self.scope.titles
             self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed]
-            self._deadline = time.monotonic() + _WORKDAY_SECONDS
+            self._deadline = self.crew.deadline if alone else time.monotonic() + _WORKDAY_SECONDS
             self.store.save("bot workday", Found([]))
         self._next_site()
 
@@ -268,7 +273,8 @@ class Run:
         """One Workday site after the other. Postings found meanwhile are read in between."""
         if self._sites and (self._sites[0][0] in self._listed or time.monotonic() < self._deadline):
             lead, searches = self._sites.pop(0)
-            self._board(lead, searches, partial(self._site_done, lead))
+            lead = replace(lead, since=max(self.oldest, lead.since - _OVERLAP))
+            self.crew.add("workday", partial(self._site_done, lead), _read_on, lead, self.scope.locations, searches)
 
     def _site_done(self, lead: Lead, found: Found) -> None:
         self._board_read(lead, found)
@@ -349,6 +355,14 @@ class Run:
     def _exchange_told(self, jobs: list[Job], still: set[str]) -> None:
         for job in jobs:
             self.store.checked(job, job.job_url in still)
+
+
+def _read_on(lead: Lead, places: list[str], searches: list[str]) -> Found:
+    """A Workday site in the chain of them: whatever goes wrong with this one, the chain goes on to the next."""
+    try:
+        return read_lead(lead, places, searches)
+    except Exception as error:  # noqa: BLE001 - one odd site must not end the run's Workday reading
+        return Found([], complete=False, note=f"{lead.board.host}: {error!r}")
 
 
 def employer_of(job: Job, known=()) -> str | None:

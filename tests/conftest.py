@@ -52,6 +52,7 @@ def alone(monkeypatch):
     core.trouble.clear()
     core._robots.clear()
     boards._workday_blocked.clear()
+    boards._workday_refused.clear()
 
 
 @pytest.fixture
