@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import psycopg
 from psycopg.rows import dict_row
 
+from .boards import _ask_workday, detail_address
 from .core import FetchError, company_key, posted_date, posted_moment, same_company, words
 from .pages import _GONE, _open, _structured, readable
 from .scope import Scope, load_scope
@@ -31,6 +32,9 @@ from .screen import plain
 from .store import SAVE_LOCK
 
 ROOT = Path(__file__).resolve().parent.parent
+# Where bots.toml and .env are: this folder (a GitHub run copies them in), or the private settings folder the
+# caller names (the job portal on your own computer runs this code with your settings).
+SETTINGS = Path(os.environ.get("JOBBOTS_SETTINGS") or ROOT)
 # The job boards JobBot has tested, by their own domains (a look-alike such as greenhouse.io.example.com is not one).
 _HOSTS = {"greenhouse.io": "greenhouse", "lever.co": "lever", "ashbyhq.com": "ashby", "workable.com": "workable",
           "smartrecruiters.com": "smartrecruiters", "myworkdayjobs.com": "workday", "oraclecloud.com": "oracle",
@@ -40,9 +44,9 @@ _HOSTS = {"greenhouse.io": "greenhouse", "lever.co": "lever", "ashbyhq.com": "as
           "paycomonline.net": "companies", "adp.com": "companies", "ey.com": "companies"}
 # What fake postings ask for: money up front, chat apps instead of an application, a check to deposit.
 _SCAM = re.compile(r"(pay|send|deposit|wire)\w* (us |a )?(fee|money|payment|deposit) (for|to (start|begin))|registration fee|"
-                   r"training fee|starter kit fee|gift ?cards?|(contact|message|text) (us |me )?(on|via) (telegram|whatsapp|signal)|"
+                   r"training fee|starter kit fee|(buy|purchase|send|pay( us)? (with|in))( \w+){0,2} gift ?cards?|(contact|message|text) (us |me )?(on|via) (telegram|whatsapp|signal)|"
                    r"\b(telegram|whatsapp)\b.{0,40}\b(interview|recruiter|hr)\b|deposit (the|a) check|cashier'?s check|"
-                   r"crypto(currency)? (wallet|payment)|bitcoin", re.I)
+                   r"(send|pay|deposit|transfer)\w*( \w+){0,3} (in |via |with |to )?(a )?(bitcoin|crypto(currency)?)( wallet)?\b", re.I)
 
 
 def _board(url: str) -> str | None:
@@ -51,7 +55,7 @@ def _board(url: str) -> str | None:
 
 
 def _scope() -> Scope:
-    path = ROOT / "bots.toml"
+    path = SETTINGS / "bots.toml"
     return load_scope(path) if path.is_file() else Scope()
 
 
@@ -95,6 +99,25 @@ def verify(sent: dict, scope: Scope) -> tuple[str | None, dict]:
                 return "the job site says the posting is closed", {}
             if _SCAM.search(text):
                 return "the posting asks for money, gift cards or a chat app: a known sign of a fake job", {}
+    elif _board(url) == "workday" and detail_address(url):
+        # Workday's pages don't let bots read them, but its own data feed (the one the bots collect from) does
+        try:
+            data = _ask_workday(detail_address(url))
+        except FetchError as e:
+            if e.status in (404, 410):
+                return "the job site says the posting doesn't exist (gone)", {}
+            data = {}
+        info = data.get("jobPostingInfo") or {}
+        if info:
+            if info.get("canApply") is False or info.get("posted") is False:
+                return "the job site says the posting is closed", {}
+            if info.get("title") and not _same_title(info["title"], sent["title"]):
+                return f"the job site names a different job ({str(info['title'])[:60]})", {}
+            facts.update({k: str(v) for k, v in (("title", info.get("title")), ("location", info.get("location")),
+                                                  ("posted", info.get("startDate"))) if v})
+            if _SCAM.search(plain(info.get("jobDescription") or "")):
+                return "the posting asks for money, gift cards or a chat app: a known sign of a fake job", {}
+            checked = True
     day = posted_date(facts["posted"], date.today()) if facts["posted"] else ""
     if scope.skip_days and day and day[:10] < (date.today() - timedelta(days=scope.skip_days)).isoformat():
         return f"posted {day[:10]}, more than {scope.skip_days} days ago", {}
@@ -106,9 +129,9 @@ def verify(sent: dict, scope: Scope) -> tuple[str | None, dict]:
 
 
 def _database_url() -> str:
-    """The bots' own login (it may add jobs), from this repository's .env first: a caller's DATABASE_URL may be another
+    """The bots' own login (it may add jobs), from the settings folder's .env first: a caller's DATABASE_URL may be another
     app's read-only one (the portal's)."""
-    env = Path(__file__).resolve().parent.parent / ".env"
+    env = SETTINGS / ".env"
     if env.is_file():
         for line in env.read_text().splitlines():
             m = re.match(r"\s*DATABASE_URL\s*=\s*['\"]?([^'\"\s]+)", line)
