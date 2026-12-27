@@ -224,7 +224,8 @@ def plan_round(url: str, sleep: Callable[[float], None] = time.sleep) -> None:
     store = Store(url, date.today())
     try:
         store.keep_note("round", {"began": start, "jobs": len(jobs), "expected_minutes": round(minutes), **_github()})
-        store.keep_log({"plan"}, "", began, "round", {**facts, "jobs": len(jobs), "expected_minutes": round(minutes), "db_bytes": received()})
+        # From the round's start, not the plan's: the database slept while the plan waited (see Store.awake_hours).
+        store.keep_log({"plan"}, "", start, "round", {**facts, "jobs": len(jobs), "expected_minutes": round(minutes), "db_bytes": received()})
     finally:
         store.close()
     _planned(jobs, f"a round of {len(jobs)} jobs, expected to take {minutes:.0f} minutes; rounds start {gap:.0f} minutes apart or more")

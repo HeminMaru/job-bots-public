@@ -114,6 +114,7 @@ def test_a_round_is_planned_when_due_and_the_next_waits_its_turn(url, clock, cap
     store = Store(url, date.today())
     assert [r["outcome"] for r in store.run_log(1)] == ["round", "round"]
     assert store.note("round")["jobs"] == count
+    assert store.awake_hours(0) < 0.2  # the hour waited is not counted as the database's
 
 
 def test_no_round_once_the_month_allowance_is_spent(url, clock, capsys, monkeypatch):
