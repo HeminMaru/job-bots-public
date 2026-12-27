@@ -34,6 +34,7 @@ DAILY = 20 * HOUR
 AGAIN = HOUR
 _SEEN_AGAIN = 6 * HOUR  # a job seen again sooner than this is not written again
 _TRIES = 3  # a save that two runs collide on is tried this often
+LOG_DAYS = 90  # how long the run log keeps each run
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS companies (  -- kept for good, so that facts about a company can refer to its id
@@ -77,6 +78,12 @@ CREATE TABLE IF NOT EXISTS reads (  -- every job list read
     tag TEXT NOT NULL                   -- what its site calls that version of it
 );
 CREATE TABLE IF NOT EXISTS notes (name TEXT PRIMARY KEY, value JSONB NOT NULL);
+CREATE TABLE IF NOT EXISTS run_log (  -- every run of every bot, kept {LOG_DAYS} days, to see over weeks what each one does
+    id BIGSERIAL PRIMARY KEY, bots TEXT NOT NULL, part TEXT NOT NULL DEFAULT '', began FLOAT8 NOT NULL, ended FLOAT8 NOT NULL,
+    outcome TEXT NOT NULL,  -- done, not needed (--gap), busy (another run has the bots), failed: <kind of error>
+    stats JSONB NOT NULL  -- see cli.run_stats
+);
+CREATE INDEX IF NOT EXISTS run_log_began ON run_log (began);
 CREATE TABLE IF NOT EXISTS searches (  -- every paid search made
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     day TEXT NOT NULL, title TEXT NOT NULL, found INTEGER
@@ -152,6 +159,18 @@ def _clean(text: str) -> str:
     return text.replace("\0", "").encode("utf-8", "replace").decode()
 
 
+@dataclass(frozen=True)
+class Saved:
+    """What one save did, for the run log: jobs in the list, new ones, new ones in the field, and jobs closed."""
+
+    listed: int = 0
+    new: int = 0
+    new_fits: int = 0
+    closed: int = 0
+
+
+
+
 def _run_name(bots: Iterable[str], part: str) -> str:
     """The note that keeps the summary of the latest run of these bots."""
     return " ".join(["run", *sorted(bots), *([part] if part else [])])
@@ -167,6 +186,7 @@ class Store:
         self.version = version
         self.oldest = (today - timedelta(days=self.scope.skip_days)).isoformat() if self.scope.skip_days else ""
         self.today = today
+        self.last_save = Saved()
         # No single statement may hang a run: a lock waited on for 2 minutes, or a query over 15, is an error instead.
         self.db = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=30)
         self.db.execute("SET lock_timeout = '2min'")
@@ -303,6 +323,27 @@ class Store:
                 "began": max(r["began"] for r in runs), "ended": max(r["ended"] for r in runs),
                 "problems": list(dict.fromkeys(p for r in runs for p in r["problems"])), "places": summary["places"]})
 
+    def keep_log(self, bots: Iterable[str], part: str, began: float, outcome: str, stats: dict) -> None:
+        """Add a run to the run log, and forget runs older than LOG_DAYS."""
+        self.db.execute("INSERT INTO run_log (bots, part, began, ended, outcome, stats) VALUES (%s, %s, %s, %s, %s, %s)",
+                        (" ".join(sorted(bots)), part, began, time.time(), outcome, Jsonb(stats)))
+        self.db.execute("DELETE FROM run_log WHERE began < %s", (time.time() - LOG_DAYS * DAY,))
+
+    def run_log(self, days: float) -> list[dict]:
+        """The runs of the last few days, oldest first."""
+        return self.db.execute("SELECT * FROM run_log WHERE began > %s ORDER BY began", (time.time() - days * DAY,)).fetchall()
+
+    def turns(self, systems: Iterable[str]) -> dict[str, dict]:
+        """How far each system's boards are in their turns: known, never read, read in the last 4 and 24 hours, and how
+        many hours ago the longest unread was read."""
+        rows = self.db.execute(
+            """SELECT system, count(*) AS known, count(*) FILTER (WHERE r.at IS NULL) AS never,
+                      count(*) FILTER (WHERE r.at > %(now)s - 4 * 3600) AS read_4h, count(*) FILTER (WHERE r.at > %(now)s - 86400) AS read_24h,
+                      round(((%(now)s - min(r.at)) / 3600)::numeric, 1)::float8 AS oldest_hours
+               FROM boards b LEFT JOIN reads r USING (origin) WHERE system = ANY(%(systems)s) GROUP BY system""",
+            {"now": time.time(), "systems": list(systems)})
+        return {r.pop("system"): r for r in rows}
+
     def forget_old(self) -> int:
         """Delete jobs past the age limit. Says how many. One without a date is past it once first seen that long ago."""
         if not self.oldest:
@@ -431,6 +472,7 @@ class Store:
         `back` tells that the list was read all the way back to the age limit.
         """
         now, before = time.time(), self.last_read(origin)
+        self.last_save = Saved()
         # A list that gives no dates: what it did not have last time was posted since then.
         since = date.fromtimestamp(before.at).isoformat() if before.at else ""
         # Bots that work side by side may lock the same jobs or companies in a different order. Postgres then
@@ -491,7 +533,7 @@ class Store:
         self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
         self.db.execute("UPDATE jobs SET last_seen = i.seen, closed = NULL FROM incoming i WHERE i.old AND md5(jobs.job_url)::uuid = i.key")
         # A job keeps its first date, and its place once the description has been read.
-        new = self.db.execute(
+        counted = self.db.execute(
             """WITH saved AS (
                 INSERT INTO jobs (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, origin, detail_url, description, first_seen, last_seen)
                 SELECT * FROM (
@@ -516,14 +558,16 @@ class Store:
                       IS DISTINCT FROM (excluded.title, excluded.fits, excluded.origin, excluded.apply_url, excluded.detail_url)
                    OR (jobs.posted_at IS NULL AND excluded.posted_at IS NOT NULL) OR (jobs.posted = '' AND excluded.posted != '')
                    OR (coalesce(jobs.description, '') = '' AND jobs.reading_version IS DISTINCT FROM %(version)s AND excluded.description IS NOT NULL)
-                RETURNING xmax = 0 AS new)
-               SELECT count(*) FILTER (WHERE new) AS n FROM saved""",
+                RETURNING xmax = 0 AS new, fits)
+               SELECT count(*) FILTER (WHERE new) AS n, count(*) FILTER (WHERE new AND fits) AS fits FROM saved""",
             {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN, "version": self.version},
-        ).fetchone()["n"]
+        ).fetchone()
+        new, closed = counted["n"], 0
         if close:
-            self.db.execute(
+            closed = self.db.execute(
                 """UPDATE jobs SET closed = %s, last_seen = %s WHERE origin = %s AND closed IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.key = md5(jobs.job_url)::uuid)""", (self.today.isoformat(), now, origin))
+                   AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.key = md5(jobs.job_url)::uuid)""", (self.today.isoformat(), now, origin)).rowcount
+        self.last_save = Saved(len(one), new, counted["fits"], closed)
         self.db.execute("DROP TABLE incoming")
         return new
 

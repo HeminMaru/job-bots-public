@@ -6,6 +6,9 @@
 # 8 parts, each reading its own eighth of the boards, so that all of them are read in about 2 hours. "upkeep" does what all share: deletes jobs past the age limit,
 # opens descriptions earlier runs could not, checks which jobs closed and follows job-board links to the employer.
 # Once a server runs the bots, turn this off: gh workflow disable bots
+# Every run, also one that does nothing or fails, is kept 90 days in the database's run_log table: what each bot read,
+# found new, failed or was refused on, left for lack of time, and how far each system's boards are in their turns.
+# To see it, with DATABASE_URL set: python -m jobbots --history 7
 name: bots
 on:
   workflow_dispatch:

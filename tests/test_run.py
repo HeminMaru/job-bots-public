@@ -544,3 +544,41 @@ def test_only_company_board_bots_can_be_split():
         cli.main(["--bot", "google", "--part", "1/2"])
     with pytest.raises(SystemExit):
         cli.main(["--bot", "workday", "--part", "3/2"])
+
+
+def test_every_run_goes_into_the_run_log(site, url, capsys):
+    """What each run read and found is kept, also for a run that was not needed or found its bots busy, so that the
+    bots can be tuned over weeks (--history)."""
+    site.add("1", "Security Analyst", 2)
+    site.add("2", "Chef", 2)
+    assert site.run() == ["Security Analyst"]
+    (done,) = site.rows("SELECT * FROM run_log")
+    assert (done["bots"], done["outcome"]) == ("companies upkeep", "done")
+    lever = done["stats"]["places"]["lever"]
+    assert (lever["due"], lever["read"], lever["new"], lever["new_fits"], lever.get("failed", 0)) == (1, 1, 2, 1, 0)
+    assert "greenhouse" not in done["stats"]["places"]  # nothing happened there
+    assert done["stats"]["places"]["postings"]["described"] >= 1
+    assert done["stats"]["turns"]["lever"]["known"] == 1
+    out = capsys.readouterr().out
+    assert "lever" in out and "new_fits" in out and "described" in out  # the counts in the log, which name no company
+
+    scope = Scope(titles=["security"])
+    assert cli.run(url, scope, [], {"companies"}, gap=3600) == 0  # the last run of these bots, alone, is not known yet
+    assert cli.run(url, scope, [], {"companies"}, gap=3600) == 0
+    other = Store(url, date.today())
+    other.claim({"companies"}, EVERY)
+    assert cli.run(url, scope, [], {"companies"}) == 2
+    other.close()
+    assert [r["outcome"] for r in site.rows("SELECT outcome FROM run_log ORDER BY id")] == ["done", "done", "not needed", "busy"]
+
+    site.down = True
+    site.clock.later(hours=2)
+    site.run()
+    last = site.rows("SELECT stats FROM run_log ORDER BY id DESC LIMIT 1")[0]["stats"]["places"]["lever"]
+    assert (last["read"], last["failed"]) == (1, 1)
+
+    capsys.readouterr()
+    assert cli.main(["--history", "7"]) == 0
+    out = capsys.readouterr().out
+    assert "6 runs" in out or "5 runs" in out
+    assert "companies upkeep" in out and "lever" in out

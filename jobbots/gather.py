@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import random
+import re
 import time
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, timedelta
@@ -32,7 +34,7 @@ from .portals import (
 )
 from .scope import Scope
 from .screen import plain
-from .store import AGAIN, DAILY, HOUR, Store
+from .store import AGAIN, DAILY, HOUR, Saved, Store
 
 GOOGLE = "google:"
 _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of posting
@@ -51,6 +53,7 @@ _CHECKS = 600  # links opened in one run; the longest unchecked come first
 _FOLLOWS = 800  # job-board links followed to the employer in one run; the newest jobs first
 _FOLLOWED = ("nlx",)  # job boards whose links lead on to the employer's own page; see links.py
 _HIDDEN = ("himalayas", "jobicy")  # job boards that hide the employer's link; their jobs are looked for on the employer's board
+_REFUSED = re.compile(r"blocking bots|turned the bots away|fewer requests")  # a site's way of saying: not so fast
 _MAYBE_CLOSED = ("google jobs", "newgrad", "careers page")  # lists that keep closed jobs
 
 
@@ -123,6 +126,8 @@ class Run:
         self.scope, self.lines, self.store, self.team, self.key = scope, lines, store, team, key
         self.part = part  # of the boards, when several runs share them
         self._mark = f" {part}" if part.of > 1 else ""  # in the names of what each part remembers for itself
+        # For the run log: by place (a hiring system, portal, "postings", ...), how many of each thing happened.
+        self.tally: defaultdict[str, Counter[str]] = defaultdict(Counter)
         self.crew = Crew()
         self.oldest = oldest_moment(scope.skip_days)
         self.direct = store.boards_read()
@@ -174,6 +179,22 @@ class Run:
     def _due(self, origin: str, seconds: float = DAILY) -> bool:
         return time.time() - self.store.last_read(origin).at > seconds
 
+    def _count(self, place: str, found: Found, saved: bool) -> None:
+        """Count one list read, for the run log: how it went and what its save did."""
+        t = self.tally[place]
+        t["read"] += 1
+        if not found.complete:
+            t["failed"] += 1
+            if _REFUSED.search(found.note):
+                t["refused"] += 1
+        elif found.jobs is None:
+            t["unchanged"] += 1
+        s = self.store.last_save if saved else Saved()
+        t["listed"] += s.listed
+        t["new"] += s.new
+        t["new_fits"] += s.new_fits
+        t["closed"] += s.closed
+
     def _note(self, name: str, problem: str) -> None:
         """Report a site's first problem; the others are mostly the same."""
         if problem and name not in self._noted:
@@ -196,6 +217,7 @@ class Run:
     def _portal_read(self, name: str, origin: str, back: bool, found: Found) -> None:
         self._note(name, found.note)
         self._save(origin, found, back)
+        self._count(name, found, True)
         if name in LISTS:
             self._lists -= 1
             if not self._lists:
@@ -227,6 +249,7 @@ class Run:
         if found.note:
             self.crew.notes.append(found.note)
         self._save(line, found)
+        self._count("companies", found, True)
 
     def _board(self, lead: Lead, searches: list[str] | None = None, then: Callable | None = None) -> None:
         system = lead.board.system
@@ -235,8 +258,9 @@ class Run:
 
     def _board_read(self, lead: Lead, found: Found) -> None:
         self._note(lead.board.system, found.note)
-        if found.complete or found.jobs:
+        if saved := bool(found.complete or found.jobs):
             self._save(lead.origin, found)
+        self._count(lead.board.system, found, saved)
 
     def _boards(self) -> None:
         """Read the company boards, now that the lists have shown which are worth it."""
@@ -244,6 +268,7 @@ class Run:
         for system in _READ_ALL:
             due = [x for x in self.store.leads(system)
                    if self.part.holds(x.origin) and (system in self.team or ("companies" in self.team and x.origin in listed))]
+            self.tally[system]["due"] += len(due)
             for lead in due:
                 self._board(lead)
         for system in BY_COMPANY:
@@ -263,6 +288,7 @@ class Run:
             self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed and self.part.holds(x.origin)]
             self._deadline = self.crew.deadline if alone else time.monotonic() + _WORKDAY_SECONDS
             self.store.save("bot workday" + self._mark, Found([]))
+        self.tally["workday"]["due"] += len(self._sites)
         self._next_site()
 
     def _find_boards(self, system: str) -> None:
@@ -300,7 +326,9 @@ class Run:
 
     def _google_read(self, number: int, result: tuple[list[Job], dict[Board, str]]) -> None:
         jobs, boards = result
-        self.store.search_found(number, self._save(GOOGLE, Found(jobs, leads=[Lead(b, name, interest=1) for b, name in boards.items()])))
+        found = Found(jobs, leads=[Lead(b, name, interest=1) for b, name in boards.items()])
+        self.store.search_found(number, self._save(GOOGLE, found))
+        self._count("google", found, True)
         # LinkedIn may be the only link Google has, while the company has a board of its own.
         known = self.store.companies()
         for name in {j.company for j in jobs if j.source.startswith("linkedin") and name_key(j.company) not in known}:
@@ -326,11 +354,15 @@ class Run:
     def _posting_read(self, job: Job, error: FetchError | None) -> None:
         if error is None:
             self.store.described(job)
+            self.tally["postings"]["described"] += 1
         elif error.status in (404, 410):
             self.store.gone(job)
+            self.tally["postings"]["gone"] += 1
         elif error.status in (401, 403, 406, 451) and "blocking bots" not in str(error):
             self.store.unreadable(job)
-        # Otherwise the site was busy, and the next run tries again.
+            self.tally["postings"]["unreadable"] += 1
+        else:  # the site was busy, and the next run tries again
+            self.tally["postings"]["busy"] += 1
 
     def check(self) -> None:
         """See whether jobs are still open that no list has shown lately, or whose list may be wrong."""
@@ -341,7 +373,11 @@ class Run:
             self.crew.add("nlx", partial(self._exchange_told, part), nlx_open, [j.job_url for j in part])
         for job in stale:
             if job.source != "nlx":
-                self.crew.add(_site(job), partial(self.store.checked, job), still_open, job)
+                self.crew.add(_site(job), partial(self._checked, job), still_open, job)
+
+    def _checked(self, job: Job, is_open: bool | None) -> None:
+        self.store.checked(job, is_open)
+        self.tally["checks"]["open" if is_open else "unknown" if is_open is None else "closed"] += 1
 
     def follow(self) -> None:
         """Find the employer's own page for jobs that a job board only passes along, once for each job."""
@@ -355,10 +391,11 @@ class Run:
     def _followed(self, job: Job, link: str | None) -> None:
         if link is not None:  # None: a site didn't answer, so the next run tries again
             self.store.followed(job, link)
+        self.tally["follows"]["no answer" if link is None else "found" if link else "none"] += 1
 
     def _exchange_told(self, jobs: list[Job], still: set[str]) -> None:
         for job in jobs:
-            self.store.checked(job, job.job_url in still)
+            self._checked(job, job.job_url in still)
 
 
 def _read_on(lead: Lead, places: list[str], searches: list[str]) -> Found:

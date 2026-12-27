@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -117,29 +118,35 @@ class Crew:
         self._added = 0
         self.deadline = float("inf")  # time.monotonic() after which work not yet begun is dropped (read next run)
         self.dropped = 0
+        # For the run log (see cli.run): by site, the seconds spent working, the work left at the deadline, the errors.
+        self.busy: Counter[str] = Counter()
+        self.left: Counter[str] = Counter()
+        self.errors: Counter[str] = Counter()
 
     def add(self, site: str, then: Callable, work: Callable, *args: object, urgent: bool = False) -> None:
         """Call `work` soon, and then `then` with its result. Urgent work goes before the site's other work."""
         if site not in self._todo:
             self._todo[site] = PriorityQueue()
             for _ in range(AT_ONCE.get(site, 2)):
-                threading.Thread(target=self._serve, args=(self._todo[site], PAUSE.get(site, 0)), daemon=True).start()
+                threading.Thread(target=self._serve, args=(site, self._todo[site], PAUSE.get(site, 0)), daemon=True).start()
         self._open += 1
         self._added += 1
         self._todo[site].put((not urgent, self._added, then, work, args))
 
-    def _serve(self, todo: PriorityQueue, pause: float) -> None:
+    def _serve(self, site: str, todo: PriorityQueue, pause: float) -> None:
         while True:
             *_, then, work, args = todo.get()
             if work is None:
                 return
             if time.monotonic() >= self.deadline:
-                self._done.put(self._drop)  # out of time: left for the next run
+                self._done.put(partial(self._drop, site))  # out of time: left for the next run
                 continue
+            began = time.monotonic()
             try:
-                self._done.put(partial(then, work(*args)))
+                result = partial(then, work(*args))
             except Exception as error:  # noqa: BLE001 - one odd answer must not stop everything else
-                self._done.put(partial(self.notes.append, str(error) if isinstance(error, FetchError) else repr(error)))
+                result = partial(self._failed, site, str(error) if isinstance(error, FetchError) else repr(error))
+            self._done.put(partial(self._spent, site, time.monotonic() - began, result))
             time.sleep(pause)
 
     def run(self, meanwhile: Callable[[], object], seconds: float) -> None:
@@ -164,8 +171,17 @@ class Crew:
             self._open -= 1
             done()
 
-    def _drop(self) -> None:
+    def _drop(self, site: str) -> None:
         self.dropped += 1
+        self.left[site] += 1
+
+    def _failed(self, site: str, problem: str) -> None:
+        self.errors[site] += 1
+        self.notes.append(problem)
+
+    def _spent(self, site: str, seconds: float, then: Callable[[], object]) -> None:
+        self.busy[site] += seconds
+        then()
 
     def stop(self) -> None:
         for site, todo in self._todo.items():

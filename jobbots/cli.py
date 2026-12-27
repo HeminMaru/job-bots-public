@@ -57,7 +57,8 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
     follow them. A few minutes are left over for reads already going and for saving the summary.
     `public_log`: the notes, which name companies and sites, are only counted here (a public repository's logs can be
     read by anyone); they are kept in the database either way (the last_run view).
-    `part`: only this share of the boards (see Part). `gap`: nothing is done if these bots began a run more recently."""
+    `part`: only this share of the boards (see Part). `gap`: nothing is done if these bots began a run more recently.
+    Every run, also one that does nothing or fails, goes into the run log (see run_stats and --history)."""
     began_at = time.monotonic()
     step = lambda what: print(f"[{(time.monotonic() - began_at) / 60:4.1f} min] {what}", flush=True)  # noqa: E731
     if within:
@@ -66,17 +67,20 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
         faulthandler.dump_traceback_later(within + 300, exit=True)
     step("connecting to the database")
     store = Store(url, date.today(), scope, VERSION)
+    begun, work = time.time(), None
+    log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, stats or _github())  # noqa: E731
     try:
         mine = store.claim(team, EVERY, str(part))
         if busy := team - mine:
             print(f"another run is at work with: {', '.join(sorted(busy))}", file=sys.stderr)
         if not mine:
+            log("busy")
             return 2
         team = mine
         if gap and (ago := time.time() - store.last_began(team, str(part))) < gap:
             print(f"the last run began {ago / 60:.0f} minutes ago, so this one is not needed", flush=True)
+            log("not needed")
             return 0
-        begun = time.time()
         if UPKEEP in team:
             step("removing old jobs")
             if gone := store.forget_old():
@@ -113,18 +117,107 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             place[0], place[1] = place[0] + counts[0], place[1] + counts[1]
         megabytes, limit = store.size() // 2**20, store.limit() // 2**20
         store.keep_run(team, {"began": begun, "ended": time.time(), "problems": notes, "places": totals, "megabytes": megabytes}, str(part))
+        stats = run_stats(work, store, team, notes, megabytes)
+        log("done", stats)
+        print_stats(stats)
         for place, (saved, fits) in sorted(totals.items()):
             print(f"{place:24} {saved:8,} saved {fits:6,} in the field")
         if public_log and notes:
-            print(f"{len(notes)} notes, kept in the database (last_run)", file=sys.stderr)
+            print(f"{len(notes)} notes, kept in the database (last_run, run_log)", file=sys.stderr)
         elif not public_log:
             for note in notes:
                 print(f"note: {note}", file=sys.stderr)
         print(f"{sum(n for n, _ in totals.values()):,} jobs saved, after {(time.time() - begun) / 60:.0f} minutes", flush=True)
         print(f"the database takes {megabytes} MB" + (f" of the {limit} its plan allows" if limit else ""), flush=True)
         return 0
+    except Exception as error:
+        try:  # what was done until then, and the kind of error (its text may hold the database's address)
+            stats = run_stats(work, store, team, list(dict.fromkeys(work.crew.notes)), 0) if work else _github()
+            log(f"failed: {type(error).__name__}", stats)
+        except Exception:  # noqa: BLE001, S110 - the database itself may be what failed; the error below says so
+            pass
+        raise
     finally:
         store.close()
+
+
+def _github() -> dict:
+    """Which GitHub run this is, and what started it (schedule, workflow_dispatch, ...), where it is one."""
+    return {"github": {"run": os.environ.get("GITHUB_RUN_ID", ""), "event": os.environ.get("GITHUB_EVENT_NAME", "")}}
+
+
+def run_stats(work: Run, store: Store, team: set[str], notes: list[str], megabytes: int) -> dict:
+    """What a run did, for the run log. By place (a hiring system, portal, "postings", "checks", "follows"):
+    due (boards it meant to read), read, unchanged (the same as last time), failed, refused (a site said: not so
+    fast), listed (jobs in the lists it saved), new, new_fits (new and in the field), closed; and of the crew's work
+    there, busy_seconds, left (not begun by the time limit) and errors. Then how far each hiring system's boards are in
+    their turns (Store.turns), the reads still going at the limit, the notes, and the database's size."""
+    places: dict[str, dict] = {name: {k: n for k, n in counts.items() if n} for name, counts in work.tally.items()}
+    for name, seconds in work.crew.busy.items():
+        places.setdefault(name, {})["busy_seconds"] = round(seconds)
+    for name, n in work.crew.left.items():
+        places.setdefault(name, {})["left"] = n
+    for name, n in work.crew.errors.items():
+        places.setdefault(name, {})["errors"] = n
+    return {
+        **_github(),
+        "places": {name: counts for name, counts in places.items() if counts},
+        "turns": store.turns(team & set(BOARD_BOTS) or [x for x in places if x in BOARD_BOTS]),
+        "left_at_limit": work.crew.dropped - sum(work.crew.left.values()),
+        "notes": len(notes),
+        "problems": notes[:100],
+        "megabytes": megabytes,
+    }
+
+
+_COLUMNS = ("due", "read", "unchanged", "failed", "refused", "new", "new_fits", "closed", "left", "errors")
+
+
+def print_stats(stats: dict) -> None:
+    """A run's counts by place, which name no company or site, so they can go in a public log."""
+    print(f"{'place':16}" + "".join(f"{c:>10}" for c in _COLUMNS) + f"{'minutes':>9}")
+    for name, counts in sorted(stats["places"].items()):
+        print(f"{name:16}" + "".join(f"{counts.get(c, 0):>10,}" for c in _COLUMNS) + f"{counts.get('busy_seconds', 0) / 60:>9.0f}")
+    for name, counts in sorted(stats["places"].items()):  # postings, checks, follows: counted their own way
+        if other := {k: n for k, n in counts.items() if k not in (*_COLUMNS, "busy_seconds", "listed")}:
+            print(f"{name:16} " + ", ".join(f"{k} {n:,}" for k, n in sorted(other.items())))
+    for system, t in sorted(stats["turns"].items()):
+        print(f"{system:16} {t['known']:,} boards: {t['never']:,} never read, {t['read_4h']:,} read in 4 hours, "
+              f"{t['read_24h']:,} in 24 hours, the longest unread {t['oldest_hours'] or 0:.0f} hours ago")
+
+
+def history(url: str, days: float) -> None:
+    """The run log of the last few days, by bot: how often each ran, did nothing or failed, how long it read, and
+    what it found. Then how far each system's boards were in their turns at its latest run."""
+    store = Store(url, date.today())
+    try:
+        runs = store.run_log(days)
+    finally:
+        store.close()
+    if not runs:
+        print(f"no runs in the last {days:g} days")
+        return
+    by: dict[str, list[dict]] = {}
+    for r in runs:
+        by.setdefault(" ".join(filter(None, (r["bots"], r["part"]))), []).append(r)
+    print(f"the last {days:g} days, {len(runs):,} runs")
+    print(f"{'bot':20}{'done':>6}{'skipped':>8}{'busy':>6}{'failed':>7}{'avg min':>8}{'read':>9}{'refused':>8}{'left':>8}{'new':>8}{'new fits':>9}")
+    for name, rs in sorted(by.items()):
+        done = [r for r in rs if r["outcome"] == "done"]
+        total = lambda what: sum(c.get(what, 0) for r in done for c in r["stats"].get("places", {}).values())  # noqa: E731
+        minutes = sum(r["ended"] - r["began"] for r in done) / 60 / max(len(done), 1)
+        print(f"{name:20}{len(done):>6}{sum(r['outcome'] == 'not needed' for r in rs):>8}{sum(r['outcome'] == 'busy' for r in rs):>6}"
+              f"{sum(r['outcome'].startswith('failed') for r in rs):>7}{minutes:>8.0f}{total('read'):>9,}{total('refused'):>8,}"
+              f"{total('left'):>8,}{total('new'):>8,}{total('new_fits'):>9,}")
+    failures = [r for r in runs if r["outcome"].startswith("failed")]
+    for r in failures[-10:]:
+        print(f"failed {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['began']))} {r['bots']} {r['part']}: {r['outcome'][8:]}")
+    latest: dict[str, dict] = {}
+    for r in runs:
+        latest.update(r["stats"].get("turns", {}))
+    for system, t in sorted(latest.items()):
+        print(f"{system:16} {t['known']:,} boards: {t['never']:,} never read, {t['read_24h']:,} read in 24 hours, "
+              f"the longest unread {t['oldest_hours'] or 0:.0f} hours ago")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -136,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
                         "while other runs read the others (company-board bots only)")
     parser.add_argument("--gap", type=seconds, default=0, metavar="TIME", help="do nothing if the same bots began a run less than this long ago, "
                         "such as 3h45m; for a schedule that tries more often than it needs to, so that a skipped turn is made up soon")
+    parser.add_argument("--history", type=float, metavar="DAYS", help="show the run log of the last DAYS days and stop")
     parser.add_argument("--public-log", action="store_true", help="name no company or site in the log, only count the notes (for a public repository)")
     parser.add_argument("--scope", type=Path, default=HERE / "bots.toml", help="what to look for (default: bots.toml)")
     parser.add_argument("-c", "--companies", type=Path, default=HERE / "companies.txt", help="company names and careers pages (default: companies.txt)")
@@ -143,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     url = os.environ.get("DATABASE_URL", "")
     if not url:
         parser.error("set DATABASE_URL to the address of the Postgres database")
+    if args.history:
+        history(url, args.history)
+        return 0
     scope = load_scope(args.scope)
     text = args.companies.read_text(encoding="utf-8") if args.companies.exists() else ""
     lines = [s for x in text.splitlines() if (s := x.strip()) and not s.startswith("#")]
