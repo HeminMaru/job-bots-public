@@ -115,6 +115,10 @@ def verify(sent: dict, scope: Scope) -> tuple[str | None, dict]:
                 return f"the job site names a different job ({str(info['title'])[:60]})", {}
             facts.update({k: str(v) for k, v in (("title", info.get("title")), ("location", info.get("location")),
                                                   ("posted", info.get("startDate"))) if v})
+            country = str((info.get("country") or {}).get("descriptor") or "").strip()
+            if country and country.lower() not in facts["location"].lower():
+                # "Remote" says nowhere: the country the job belongs to does ("Remote, India" is outside the places)
+                facts["location"] = f"{facts['location']}, {country}" if facts["location"] else country
             if _SCAM.search(plain(info.get("jobDescription") or "")):
                 return "the posting asks for money, gift cards or a chat app: a known sign of a fake job", {}
             checked = True

@@ -50,3 +50,15 @@ def test_scam_signs_are_asks_not_mentions():
     for fine in ("stored value products such as gift cards, and eligible credit card rewards",
                  "experience with cryptocurrencies and bitcoin payments is a plus"):
         assert not addjob._SCAM.search(fine), fine
+
+
+def test_a_remote_workday_posting_counts_where_its_country_is(monkeypatch):
+    scope = Scope(locations=["United States"])  # as bots.toml has it
+    today = date.today().isoformat()
+    _feed(monkeypatch, {"jobPostingInfo": {"title": "Security Analyst", "location": "Remote", "canApply": True,
+                                           "startDate": today, "country": {"descriptor": "India"}}})
+    why, _ = addjob.verify(_sent(), scope)
+    assert why and "India" in why
+    _feed(monkeypatch, {"jobPostingInfo": {"title": "Security Analyst", "location": "Remote", "canApply": True,
+                                           "startDate": today, "country": {"descriptor": "United States of America"}}})
+    assert addjob.verify(_sent(), scope)[0] is None
