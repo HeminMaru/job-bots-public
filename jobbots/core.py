@@ -112,11 +112,17 @@ PATIENCE = 3
 trouble: Counter[str] = Counter()  # failures in a row, by site
 
 
+# Hosting services whose customers each have a site of their own, which can fail alone: one company's broken or
+# closed Workday site says nothing about the next company's. (Workday turning the bots away everywhere is noticed
+# apart from this, in boards.py.)
+_OWN_SITES = (".oraclecloud.com", ".myworkdayjobs.com", ".myworkdaysite.com")
+
+
 def _site(url: str) -> str:
-    """Whom a failure is blamed on. Oracle's customers each have a server of their own, so one can be down alone,
-    and Workable's job search turns readers away while its companies' boards still let them in."""
+    """Whom a failure is blamed on. A company with a site of its own on a hosting service (Oracle, Workday) is blamed
+    alone, and Workable's job search turns readers away while its companies' boards still let them in."""
     host = urlsplit(url).hostname or ""
-    return host if host.endswith(".oraclecloud.com") or host == "jobs.workable.com" else ".".join(host.split(".")[-2:])
+    return host if host.endswith(_OWN_SITES) or host == "jobs.workable.com" else ".".join(host.split(".")[-2:])
 
 
 def _ask(url: str, body: dict | None, timeout: int, attempts: int, tag: str = "") -> tuple[bytes | None, str]:

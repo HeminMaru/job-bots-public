@@ -237,6 +237,15 @@ def test_a_site_that_keeps_failing_is_left_alone(answers):
     assert core.fetch("https://other.example/") == "fine"
 
 
+def test_one_companys_failing_workday_site_leaves_the_others_open(answers):
+    """Workday gives each company a site of its own: several broken ones in a row don't stop the rest of the run."""
+    answers(lambda url: 503 if "broken" in url else "fine")
+    for n in range(core.PATIENCE + 2):
+        with pytest.raises(FetchError):
+            core.fetch(f"https://broken{n}.wd5.myworkdayjobs.com/wday/cxs/x/jobs", attempts=1)
+    assert core.fetch("https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/jobs") == "fine"
+
+
 @pytest.mark.parametrize(("wait", "requests"), [("600", 1), ("30", core.ATTEMPTS), ("", core.ATTEMPTS)])
 def test_a_site_that_asks_for_fewer_requests_is_left_alone(monkeypatch, wait, requests):
     asked, naps = [], []
