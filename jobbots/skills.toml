@@ -60,7 +60,7 @@ topics = ["ICS|industrial control|industrial control systems", "SCADA", "PLC|PLC
 
 [skills."systems administration"]
 counts = 4
-topics = ["systems administration|system administration|administering", "VMware|Hyper-V|virtualization", "Windows Server", "Microsoft 365|M365|Office 365", "help desk|helpdesk"]
+topics = ["systems administration|system administration|systems administrator|system administrator|sysadmin", "VMware|Hyper-V|virtualization", "Windows Server", "Microsoft 365|M365|Office 365", "help desk|helpdesk"]
 
 [skills.cryptography]
 counts = 5
