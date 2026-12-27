@@ -13,12 +13,12 @@ from pathlib import Path
 
 import psycopg
 
-from .bots import BOARD_BOTS, EVERY, UPKEEP, WHOLE, Part, place_of
+from .bots import BOARD_BOTS, EVERY, SPLITTABLE, UPKEEP, WHOLE, Part, place_of
 from .gather import Run
 from .plan import matrix
 from .reading import VERSION, read
 from .scope import Scope, load_scope
-from .store import GONE_DAYS, Store
+from .store import GONE_DAYS, Store, received
 
 HERE = Path(__file__).parent.parent
 KEY_FILE = HERE / "serpapi.key"
@@ -69,7 +69,8 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
     step("connecting to the database")
     store = Store(url, date.today(), scope, VERSION)
     begun, work = time.time(), None
-    log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, stats or _github())  # noqa: E731
+    # With the bytes the database sent this run: Neon's free plan sends 5 GB a month (see plan.py).
+    log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, {**(stats or _github()), "db_bytes": received()})  # noqa: E731
     try:
         mine = store.claim(team, EVERY, str(part))
         if busy := team - mine:
@@ -82,7 +83,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
             print(f"the last run began {ago / 60:.0f} minutes ago, so this one is not needed", flush=True)
             log("not needed")
             return 0
-        if UPKEEP in team:
+        if UPKEEP in team and part.number == 1:  # once a round, not by every part
             step("removing old jobs")
             if gone := store.forget_old():
                 print(f"{gone:,} jobs older than {scope.skip_days} days deleted")
@@ -239,8 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--within", type=seconds, default=0, metavar="TIME", help="finish each run within this long, such as 50m; what is left waits for the next run")
     parser.add_argument("--every", type=seconds, metavar="TIME", help="keep running, and start again this long after each start, such as 2h")
     parser.add_argument("--bot", action="append", choices=EVERY, metavar="NAME", help=f"run only this bot; repeat for several: {', '.join(EVERY)}")
-    parser.add_argument("--part", type=part, default=WHOLE, metavar="K/N", help="read only the K-th of N shares of the boards, such as 3/8, "
-                        "while other runs read the others (company-board bots only)")
+    parser.add_argument("--part", type=part, default=WHOLE, metavar="K/N", help="do only the K-th of N shares of the work, such as 3/8, "
+                        "while other runs do the others (company-board bots and the upkeep only)")
     parser.add_argument("--gap", type=seconds, default=0, metavar="TIME", help="do nothing if the same bots began a run less than this long ago, "
                         "such as 3h45m; for a schedule that tries more often than it needs to, so that a skipped turn is made up soon")
     parser.add_argument("--plan", action="store_true", help="print the round's jobs for GitHub (longest first, Workday in parts) and stop")
@@ -262,8 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     text = args.companies.read_text(encoding="utf-8") if args.companies.exists() else ""
     lines = [s for x in text.splitlines() if (s := x.strip()) and not s.startswith("#")]
     team = set(args.bot or EVERY)
-    if args.part.of > 1 and not team <= set(BOARD_BOTS):
-        parser.error("--part shares company boards: give only --bot names of hiring systems, such as --bot workday")
+    if args.part.of > 1 and not team <= set(SPLITTABLE):
+        parser.error("--part shares company boards or the upkeep's postings: give only --bot names of hiring systems, or upkeep")
     while True:
         begun = time.time()
         try:

@@ -52,20 +52,29 @@ EVERY = (*BOTS, UPKEEP)  # what --bot may name; a run without --bot does all of 
 
 @dataclass(frozen=True)
 class Part:
-    """One of several GitHub jobs that share a hiring system's boards between them, so that together they read all of
-    them sooner. Each board falls to one part, the same one every run (by a hash of its address)."""
+    """One of several GitHub jobs that share a bot's work between them, so that together they get through it sooner:
+    a hiring system's boards, or the upkeep's postings. Each board or posting falls to one part, the same one every
+    run, by a hash of its address. The database picks a part's rows itself (`where`), so that no job is sent the
+    rows of the others."""
 
     number: int = 1
     of: int = 1
 
-    def holds(self, origin: str) -> bool:
-        return self.of == 1 or int(hashlib.md5(origin.encode()).hexdigest(), 16) % self.of == self.number - 1
+    def holds(self, key: str) -> bool:
+        return self.of == 1 or int(hashlib.md5(key.encode()).hexdigest()[:15], 16) % self.of == self.number - 1
+
+    def where(self, column: str) -> tuple[str, list[int]]:
+        """`holds` in SQL, on a text column, with the values it needs; TRUE for the whole of a bot."""
+        if self.of == 1:
+            return "TRUE", []
+        return f"('x' || substr(md5({column}), 1, 15))::bit(60)::bigint %% %s = %s", [self.of, self.number - 1]
 
     def __str__(self) -> str:
         return f"{self.number}/{self.of}" if self.of > 1 else ""
 
 
 WHOLE = Part()
+SPLITTABLE = (*BOARD_BOTS, UPKEEP)  # bots whose work can be shared by parts
 
 AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1, "himalayas": 1, "jobicy": 1,
            "bamboohr": 3, "companies": 6}

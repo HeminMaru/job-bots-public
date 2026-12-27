@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import time
@@ -9,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, timedelta
-from functools import partial
+from functools import cached_property, partial
 from urllib.parse import urlsplit
 
 from . import search
@@ -50,6 +51,9 @@ _READ_ALL = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "bam
 # stop, so that there is always room for the jobs in it.
 FULL = 0.8
 _CHECKS = 600  # links opened in one run; the longest unchecked come first
+# Postings that earlier runs could not read, asked for by the upkeep in one round (its parts share them): no more than
+# a round gets through, since every row asked for is sent by the database (Neon's free plan sends 5 GB a month).
+_UNREAD_ROUND = 6000
 _FOLLOWS = 800  # job-board links followed to the employer in one run; the newest jobs first
 _FOLLOWED = ("nlx",)  # job boards whose links lead on to the employer's own page; see links.py
 _HIDDEN = ("himalayas", "jobicy")  # job boards that hide the employer's link; their jobs are looked for on the employer's board
@@ -130,8 +134,6 @@ class Run:
         self.tally: defaultdict[str, Counter[str]] = defaultdict(Counter)
         self.crew = Crew()
         self.oldest = oldest_moment(scope.skip_days)
-        self.direct = store.boards_read()
-        self.named = store.boards_by_company(BY_COMPANY)
         self.nearby = set(nearby_searches(scope))  # the exchange's searches for jobs outside the field
         self._lists = 0  # still being read
         self._opened: set[str] = set()
@@ -143,6 +145,20 @@ class Run:
         self._refused = float(store.note("workday_refused" + self._mark, 0))  # each part rests only for itself
         if time.time() - self._refused < _WORKDAY_REST:
             rest_workday()
+
+    @cached_property
+    def direct(self) -> frozenset[str]:
+        """The company boards read directly: only the portals' lists need to know them (Ask), so only they ask."""
+        return self.store.boards_read()
+
+    @cached_property
+    def named(self) -> dict:
+        """The known boards of the systems whose boards are found by company name (Ask), for the portals' lists."""
+        return self.store.boards_by_company(BY_COMPANY)
+
+    def _share(self, most: int) -> int:
+        """This part's share of so many: the parts together do as much as the whole bot would."""
+        return math.ceil(most / self.part.of)
 
     def start(self) -> None:
         """Set the team to work on whatever is due. Results may add more work."""
@@ -266,13 +282,19 @@ class Run:
         """Read the company boards, now that the lists have shown which are worth it."""
         listed = {x.origin: x for x in self._listed}
         for system in _READ_ALL:
-            due = [x for x in self.store.leads(system)
-                   if self.part.holds(x.origin) and (system in self.team or ("companies" in self.team and x.origin in listed))]
+            # Only the boards this run reads are asked for: a system's own bot (or this part of it) reads them all;
+            # the companies bot only those its file names.
+            if system in self.team:
+                due = self.store.leads(system, self.part)
+            elif "companies" in self.team and (named := [o for o, x in listed.items() if x.board.system == system]):
+                due = self.store.leads(system, origins=named)
+            else:
+                continue
             self.tally[system]["due"] += len(due)
             for lead in due:
                 self._board(lead)
         for system in BY_COMPANY:
-            if system in self.team:
+            if system in self.team and self.part.number == 1:  # once a round, not by every part
                 self._find_boards(system)
         if workday_blocked():
             return
@@ -285,7 +307,7 @@ class Run:
             # The other Workday sites, those with jobs in the field and the most promising first (store.leads). On its
             # own, the bot works through them for all of its run, at Workday's slow pace; sharing a run, for a while.
             quick = self.scope.workday_quick or self.scope.titles
-            self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed and self.part.holds(x.origin)]
+            self._sites += [(x, quick) for x in self.store.leads("workday", self.part) if x.origin not in listed]
             self._deadline = self.crew.deadline if alone else time.monotonic() + _WORKDAY_SECONDS
             self.store.save("bot workday" + self._mark, Found([]))
         self.tally["workday"]["due"] += len(self._sites)
@@ -342,8 +364,10 @@ class Run:
     # Single postings.
 
     def _read_new(self, origin: str = "") -> None:
-        """Open the postings that have a fitting title, place and date, to see what they ask for."""
-        for job in self.store.unread(origin):
+        """Open the postings that have a fitting title, place and date, to see what they ask for. Those of one list
+        just saved, or (the upkeep's) this part's share of all that earlier runs could not read."""
+        unread = self.store.unread(origin) if origin else self.store.unread("", self._share(_UNREAD_ROUND), self.part)
+        for job in unread:
             # A careers page or BambooHR's list may not say when a job was posted, while the posting itself does.
             undated = not job.posted and job.source in ("careers page", "bamboohr")
             if job.job_url in self._opened or (age_problem(job, self.scope) and not undated) or not place_fits(job, self.scope):
@@ -366,7 +390,7 @@ class Run:
 
     def check(self) -> None:
         """See whether jobs are still open that no list has shown lately, or whose list may be wrong."""
-        stale = self.store.to_check(_MAYBE_CLOSED, _CHECKS)
+        stale = self.store.to_check(_MAYBE_CLOSED, self._share(_CHECKS), self.part)
         exchange = [j for j in stale if j.source == "nlx"]
         for start in range(0, len(exchange), 15):
             part = exchange[start : start + 15]
@@ -381,9 +405,11 @@ class Run:
 
     def follow(self) -> None:
         """Find the employer's own page for jobs that a job board only passes along, once for each job."""
-        self.store.follow_twins(_HIDDEN, same_title)
+        if self.part.number == 1:  # once a round, not by every part
+            self.store.follow_twins(_HIDDEN, same_title)
         # Each kind gets its own turn: the exchange's thousands of links must not crowd out the hidden boards' jobs.
-        for job in self.store.to_follow(_HIDDEN, _FOLLOWS) + self.store.to_follow(_FOLLOWED, _FOLLOWS):
+        most = self._share(_FOLLOWS)
+        for job in self.store.to_follow(_HIDDEN, most, self.part) + self.store.to_follow(_FOLLOWED, most, self.part):
             # Guessed boards are one at a time: Workable turns away quick readers.
             find = partial(employer_of, known=self.store.known_boards(job.company)) if job.source in _HIDDEN else employer_of
             self.crew.add("guesses" if job.source in _HIDDEN else "links", partial(self._followed, job), find, job)

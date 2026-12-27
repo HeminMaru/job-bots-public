@@ -6,6 +6,7 @@ import pytest
 from conftest import visible
 
 from jobbots.boards import Board
+from jobbots.bots import Part
 from jobbots.core import Job, company_key
 from jobbots.portals import Found, Lead
 from jobbots.scope import Scope
@@ -169,6 +170,30 @@ def test_boards_are_read_in_strict_turns(opened, clock):
     assert slugs(store) == ["keen", "good", "plain", "listed"]
     assert store.coverage() == {"lever": (4, 3)}
     assert store.boards_read() == {board("good").origin, board("plain").origin, board("listed").origin}
+
+
+def test_the_database_gives_each_part_the_boards_it_holds(opened):
+    """A part's boards are picked by the database, so that no run is sent the boards of the others: it must pick the
+    same ones as Part.holds, and the parts together must have every board once."""
+    store = opened()
+    store.add_leads([board(f"co{n}") for n in range(60)])
+    every = {x.origin for x in store.leads("lever")}
+    shares = [{x.origin for x in store.leads("lever", Part(k, 4))} for k in range(1, 5)]
+    assert all(share == {o for o in every if Part(k, 4).holds(o)} for k, share in enumerate(shares, 1))
+    assert sorted(o for share in shares for o in share) == sorted(every)
+    assert all(shares)
+    named = [board("co3").origin, board("co7").origin]
+    assert {x.origin for x in store.leads("lever", origins=named)} == set(named)
+
+
+def test_the_upkeep_parts_share_the_postings(opened):
+    """Each part of the upkeep opens its own share of the postings that are not read yet."""
+    store = opened()
+    store.save(board("acme").origin, Found([job(n) for n in range(1, 41)], full=True))
+    every = {j.job_url for j in store.unread()}
+    shares = [{j.job_url for j in store.unread("", 1000, Part(k, 3))} for k in range(1, 4)]
+    assert sorted(u for share in shares for u in share) == sorted(every) and len(every) == 40
+    assert all(shares)
 
 
 def test_oracle_boards_are_read_daily(opened, clock):

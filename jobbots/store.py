@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 
 from . import core
 from .boards import Board
+from .bots import WHOLE, Part
 from .core import Job, company_key, name_key, neatness, posted_moment
 from .portals import DAY, Found, Lead
 from .scope import Scope
@@ -159,6 +160,29 @@ def _clean(text: str) -> str:
     return text.replace("\0", "").encode("utf-8", "replace").decode()
 
 
+_received = 0  # bytes the database has sent this process, about (see received)
+
+
+class _Counted(psycopg.Cursor):
+    """A cursor that counts the bytes of what the database sends back. Neon's free plan sends 5 GB a month, and the
+    round's plan (plan.py) paces the rounds by what the bots take."""
+
+    def execute(self, query, params=None, **options):  # noqa: ANN001, ANN201, ANN003 - as psycopg's own
+        global _received  # noqa: PLW0603 - one count for the process: one store at a time, used from one thread
+        super().execute(query, params, **options)
+        if (result := self.pgresult) is not None and (rows := result.ntuples):
+            fields = result.nfields
+            # Each row comes with a header of 7 bytes and 4 more for each field.
+            value = result.get_value
+            _received += sum(len(value(r, c) or b"") for r in range(rows) for c in range(fields)) + rows * (7 + 4 * fields)
+        return self
+
+
+def received() -> int:
+    """Bytes the database has sent this process so far, about: the values of every row, with their headers."""
+    return _received
+
+
 @dataclass(frozen=True)
 class Saved:
     """What one save did, for the run log: jobs in the list, new ones, new ones in the field, and jobs closed."""
@@ -188,7 +212,7 @@ class Store:
         self.today = today
         self.last_save = Saved()
         # No single statement may hang a run: a lock waited on for 2 minutes, or a query over 15, is an error instead.
-        self.db = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=30)
+        self.db = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=30, cursor_factory=_Counted)
         self.db.execute("SET lock_timeout = '2min'")
         self.db.execute("SET statement_timeout = '15min'")
         self.db.execute("SET client_min_messages = warning")
@@ -198,7 +222,6 @@ class Store:
                 self.db.execute("SELECT pg_advisory_xact_lock(%s)", (SAVE_LOCK,))  # no save may be half done meanwhile
                 self.db.execute(_SCHEMA)
                 self.keep_note("schema", _SCHEMA_PRINT)
-        self._too_old = {r["job_url"] for r in self.db.execute("SELECT job_url FROM too_old")}
         if scope:
             self._mark_titles()
             self._merge_companies()
@@ -340,13 +363,47 @@ class Store:
         return self.db.execute("SELECT * FROM run_log WHERE began > %s ORDER BY began", (time.time() - days * DAY,)).fetchall()
 
     def durations(self) -> list[dict]:
-        """How long the latest finished runs of each bot (or part) took, the newest first: a few rows for each, kept
-        small, since the round's plan asks for them every hour (see plan.py)."""
+        """How long the latest finished runs of each bot (or part) took, the newest first, with how many of its boards
+        were due and how many it read (a run that ran out of time read fewer). A few small rows for each bot."""
         return self.db.execute(
-            """SELECT bots, part, seconds FROM (
-                   SELECT bots, part, ended - began AS seconds, row_number() OVER (PARTITION BY bots ORDER BY began DESC) AS n
+            """SELECT bots, part, seconds, due, read FROM (
+                   SELECT bots, part, ended - began AS seconds, (stats->'places'->bots->>'due')::float8 AS due,
+                          (stats->'places'->bots->>'read')::float8 AS read, row_number() OVER (PARTITION BY bots ORDER BY began DESC) AS n
                    FROM run_log WHERE outcome = 'done' AND began > %s) x
                WHERE n <= 40 ORDER BY bots, n""", (time.time() - 14 * DAY,)).fetchall()
+
+    def last_runs(self) -> dict[str, float]:
+        """When the latest run of each bot began, of any of its parts (from the run summaries)."""
+        began: dict[str, float] = {}
+        for r in self.db.execute("SELECT name, (value->>'began')::float8 AS began FROM notes WHERE name LIKE 'run %%'"):
+            for bot in r["name"].split()[1:]:
+                if "/" not in bot:
+                    began[bot] = max(began.get(bot, 0.0), r["began"] or 0.0)
+        return began
+
+    def awake_hours(self, since: float) -> float:
+        """Hours the database was kept awake by the bots since then, by the run log: the time covered by their runs,
+        each with the 5 minutes after it that Neon waits before it lets the database sleep."""
+        row = self.db.execute(
+            """WITH s AS (SELECT began, ended + 300 AS ended FROM run_log WHERE ended > %s),
+                    g AS (SELECT began, ended, CASE WHEN began > max(ended) OVER (ORDER BY began, ended ROWS BETWEEN UNBOUNDED PRECEDING
+                                                                                  AND 1 PRECEDING) THEN 1 ELSE 0 END AS new FROM s),
+                    i AS (SELECT began, ended, sum(new) OVER (ORDER BY began, ended) AS island FROM g)
+               SELECT coalesce(sum(e - b), 0) / 3600 AS hours FROM (SELECT min(began) AS b, max(ended) AS e FROM i GROUP BY island) x""",
+            (since,)).fetchone()
+        return float(row["hours"])
+
+    def bytes_sent(self, since: float) -> float:
+        """Bytes the database sent the bots since then, about, by the run log."""
+        row = self.db.execute("SELECT coalesce(sum((stats->>'db_bytes')::float8), 0) AS b FROM run_log WHERE began > %s", (since,)).fetchone()
+        return float(row["b"])
+
+    def round_costs(self) -> list[dict]:
+        """For the latest rounds (GitHub runs), the bytes the database sent and how long they took, the newest first."""
+        return self.db.execute(
+            """SELECT stats->'github'->>'run' AS round, sum((stats->>'db_bytes')::float8) AS bytes, max(ended) - min(began) AS seconds
+               FROM run_log WHERE began > %s AND coalesce(stats->'github'->>'run', '') != '' AND outcome = 'done'
+               GROUP BY 1 ORDER BY max(ended) DESC LIMIT 10""", (time.time() - 14 * DAY,)).fetchall()
 
     def turns(self, systems: Iterable[str]) -> dict[str, dict]:
         """How far each system's boards are in their turns: known, never read, read in the last 4 and 24 hours, and how
@@ -411,16 +468,18 @@ class Store:
                 [list(column) for column in zip(*rows, strict=True)],
             )
 
-    def leads(self, system: str) -> list[Lead]:
+    def leads(self, system: str, part: Part = WHOLE, origins: Iterable[str] | None = None) -> list[Lead]:
         """The boards of one system to read now, in strict turns: the never read first (most promising first), then
         the longest unread. A board comes up again only once every other board of its system has been read since,
         and a run that cannot read them all leaves the rest at the front for the next one. Those read within the
-        hour are left out."""
+        hour are left out. Only this part's boards, or only these (`origins`): the database picks them."""
+        where, values = part.where("b.origin")
+        chosen = None if origins is None else list(origins)
         rows = self.db.execute(
-            """SELECT b.*, r.at, r.tag FROM boards b LEFT JOIN reads r USING (origin)
-               WHERE b.system = %(system)s AND (r.at IS NULL OR r.at < %(again)s)
-               ORDER BY r.at NULLS FIRST, b.interest DESC, b.origin""",
-            {"system": system, "again": time.time() - AGAIN},
+            f"""SELECT b.slug, b.host, b.company, b.interest, b.seen, r.at, r.tag FROM boards b LEFT JOIN reads r USING (origin)
+                WHERE b.system = %s AND (r.at IS NULL OR r.at < %s) AND {where} AND (%s::text[] IS NULL OR b.origin = ANY(%s::text[]))
+                ORDER BY r.at NULLS FIRST, b.interest DESC, b.origin""",
+            [system, time.time() - AGAIN, *values, chosen, chosen],
         )
         return [Lead(Board(system, r["slug"], r["host"]), r["company"], r["interest"], r["seen"], r["tag"] or "", r["at"] or 0) for r in rows]
 
@@ -510,7 +569,7 @@ class Store:
                     self.db.execute("UPDATE jobs SET last_seen = %s WHERE origin = %s AND closed IS NULL AND last_seen < %s",
                                     (now, origin, now - _SEEN_AGAIN))
             else:
-                listed = [j for j in found.jobs if j.job_url not in self._too_old and self.scope.covers(j.location)]
+                listed = [j for j in found.jobs if self.scope.covers(j.location)]
                 new = self._save_jobs(origin, listed, now, since, close=found.complete and found.full)
             if found.complete:
                 self.db.execute(
@@ -543,6 +602,8 @@ class Store:
                     link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
                     _clean(j.detail_url), _clean(plain(j.text)) if j.text else None, j.seen or now,
                     j.direct and j.seen is None, bool(day) and day[:10] < self.oldest))
+        # Jobs past the age limit or elsewhere, which are not saved again: the database knows them, no run needs to.
+        self.db.execute("DELETE FROM incoming i USING too_old t WHERE t.job_url = i.job_url")
         self.db.execute("ANALYZE incoming")
         # An employer's own date shows that a list had it wrong.
         self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
@@ -594,19 +655,21 @@ class Store:
         return [Job(r["title"], r["company"], r["location"], r["apply_url"], r["job_url"], r["source"], r["posted"],
                     posted_at=r["posted_at"], detail_url=r["detail_url"], seen=r["last_seen"]) for r in rows]
 
-    def unread(self, origin: str = "", most: int = UNREAD) -> list[Job]:
+    def unread(self, origin: str = "", most: int = UNREAD, part: Part = WHOLE) -> list[Job]:
         """Jobs whose description has not been read, on one list or on all: every job, since the portal filters
-        them. The newest first, and at most `most`, so that a run asks for no more than it can get through."""
+        them. The newest first, and at most `most`, so that a run asks for no more than it can get through. Of all
+        lists, only this part's jobs."""
         due = "(description IS NULL OR (description = '' AND reading IS NOT NULL AND reading_version IS DISTINCT FROM %s))"
         where = f"{due} AND origin = %s" if origin else f"{due} AND %s = ''"
-        return self._jobs(where + " ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s", self.version, origin, most, every=True)
+        mine, values = part.where("job_url")
+        return self._jobs(f"{where} AND {mine} ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s",
+                          self.version, origin, *values, most, every=True)
 
     def described(self, job: Job) -> None:
         """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""
         day, moment = posted_moment(job.posted, self.today)
         with self._writing():  # a neater company name changes all its jobs
             if (day and day[:10] < self.oldest) or not self.scope.covers(job.location):
-                self._too_old.add(job.job_url)
                 self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
                 self.db.execute(f"DELETE FROM jobs WHERE {_AT}", (job.job_url,))
             company = self._company_ids({job.company})[job.company]
@@ -616,10 +679,12 @@ class Store:
                 (_clean(job.text), company, _clean(job.location), day, time.time(), day, moment, moment, job.job_url),
             )
 
-    def to_follow(self, sources: Iterable[str], most: int) -> list[Job]:
-        """Open jobs in the field, from job boards that only pass visitors on, whose employer's page isn't known yet."""
-        return self._jobs("fits AND closed IS NULL AND employer_url IS NULL AND source = ANY(%s) ORDER BY first_seen DESC LIMIT %s",
-                          list(sources), most)
+    def to_follow(self, sources: Iterable[str], most: int, part: Part = WHOLE) -> list[Job]:
+        """Open jobs in the field, from job boards that only pass visitors on, whose employer's page isn't known yet.
+        Only this part's."""
+        mine, values = part.where("job_url")
+        return self._jobs(f"fits AND closed IS NULL AND employer_url IS NULL AND source = ANY(%s) AND {mine} ORDER BY first_seen DESC LIMIT %s",
+                          list(sources), *values, most)
 
     def follow_twins(self, sources: Iterable[str], same: Callable[[str], str]) -> int:
         """Give jobs from these job boards the employer's link when the employer's own board has the same job saved."""
@@ -673,11 +738,13 @@ class Store:
 
     # Whether jobs are still open.
 
-    def to_check(self, unsure: Iterable[str], most: int) -> list[Job]:
-        """Jobs to open once a day: those no list has shown lately, and those from lists that keep closed jobs."""
-        return self._jobs("""(source = ANY(%s) OR last_seen < %s) AND link_day IS DISTINCT FROM %s
-                             ORDER BY link_day NULLS FIRST, first_seen DESC LIMIT %s""",
-                          list(unsure), time.time() - DAILY, self.today.isoformat(), most)
+    def to_check(self, unsure: Iterable[str], most: int, part: Part = WHOLE) -> list[Job]:
+        """Jobs to open once a day: those no list has shown lately, and those from lists that keep closed jobs.
+        Only this part's."""
+        mine, values = part.where("job_url")
+        return self._jobs(f"""(source = ANY(%s) OR last_seen < %s) AND link_day IS DISTINCT FROM %s AND {mine}
+                              ORDER BY link_day NULLS FIRST, first_seen DESC LIMIT %s""",
+                          list(unsure), time.time() - DAILY, self.today.isoformat(), *values, most)
 
     def checked(self, job: Job, is_open: bool | None) -> None:
         """Note what opening a posting showed. None means its site would not tell."""
