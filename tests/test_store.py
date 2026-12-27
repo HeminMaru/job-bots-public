@@ -10,7 +10,7 @@ from jobbots.bots import Part
 from jobbots.core import Job, company_key
 from jobbots.portals import Found, Lead
 from jobbots.scope import Scope
-from jobbots.store import Store
+from jobbots.store import Store, received_by
 
 SECURITY = Scope(titles=["security"], skip_days=21)
 
@@ -338,7 +338,19 @@ def test_the_apply_link_is_stored_only_if_it_differs(opened, clock):
     assert [r["apply_url"] for r in store.db.execute("SELECT apply_url FROM jobs ORDER BY job_url")] == [None, "https://a.co/2/apply"]
     links = ["https://a.co/1", "https://a.co/2/apply"]
     assert [r["apply_url"] for r in store.db.execute("SELECT apply_url FROM open_jobs ORDER BY job_url")] == links
-    assert sorted(j.apply_url for j in store.unread()) == links
+
+
+def test_a_list_just_saved_is_read_a_share_at_a_time(opened, clock):
+    """A list of thousands (a whole state's job feed) gives a run only a share of its postings to read, newest first,
+    and only what reading them needs comes back: not the apply link."""
+    store = opened()
+    jobs = [Job("Security Analyst", "Acme", "", f"https://a.co/{n}/apply", f"https://a.co/{n}", "lever", clock.ago(1),
+                detail_url=f"https://a.co/{n}.json") for n in range(5)]
+    store.save("x", Found(jobs))
+    got = store.unread("x", 2)
+    assert len(got) == 2 and len(store.unread("x")) == 5
+    assert all(j.apply_url == j.job_url and j.detail_url == j.job_url + ".json" for j in got)
+    assert received_by() and all(isinstance(n, int) for n in received_by().values())
 
 
 def test_each_company_is_kept_once_and_for_good(opened, clock):

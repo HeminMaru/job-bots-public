@@ -8,7 +8,7 @@ import inspect
 import json
 import random
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -141,6 +141,7 @@ _SCHEMA_PRINT = hashlib.sha256(_SCHEMA.encode()).hexdigest()[:16]
 _AT = "md5(job_url)::uuid = md5(%s::text)::uuid"  # the job with this link
 _LOCK = 7_205_914  # held by whoever changes what every run shares (the schema, companies, the run summary)
 UNREAD = 20_000  # descriptions asked for in one run, newest first; the rest wait for later runs
+PER_LIST = 400  # of them, from one list just saved: a list of thousands (a whole state's job feed) is read a share a run
 _BOT_LOCKS = 7_205_916  # with a bot's number: held while that bot works, so that one bot never runs twice at once
 # Held by a write that touches many jobs, or companies and jobs, until it ends: such writes take turns, so two can
 # never wait on each other (a deadlock). Each lasts seconds; the bots' slow part, reading the sites, still runs side by side.
@@ -175,13 +176,29 @@ class _Counted(psycopg.Cursor):
             fields = result.nfields
             # Each row comes with a header of 7 bytes and 4 more for each field.
             value = result.get_value
-            _received += sum(len(value(r, c) or b"") for r in range(rows) for c in range(fields)) + rows * (7 + 4 * fields)
+            got = sum(len(value(r, c) or b"") for r in range(rows) for c in range(fields)) + rows * (7 + 4 * fields)
+            _received += got
+            _by_query[_query_name(query)] += got
         return self
 
 
 def received() -> int:
     """Bytes the database has sent this process so far, about: the values of every row, with their headers."""
     return _received
+
+
+_by_query: Counter[str] = Counter()
+
+
+def _query_name(query: object) -> str:
+    """A query's first words, enough to tell which of the store's queries it is."""
+    text = query.as_string() if hasattr(query, "as_string") else query.decode() if isinstance(query, bytes) else str(query)
+    return " ".join(text.split())[:60]
+
+
+def received_by() -> dict[str, int]:
+    """Of the bytes received, the most by query: which queries to make smaller (in the run log, db_bytes_by)."""
+    return dict(_by_query.most_common(6))
 
 
 @dataclass(frozen=True)
@@ -736,12 +753,20 @@ class Store:
     def unread(self, origin: str = "", most: int = UNREAD, part: Part = WHOLE) -> list[Job]:
         """Jobs whose description has not been read, on one list or on all: every job, since the portal filters
         them. The newest first, and at most `most`, so that a run asks for no more than it can get through. Of all
-        lists, only this part's jobs."""
+        lists, only this part's jobs.
+
+        Only what reading a posting needs comes back (Neon's free plan sends 5 GB a month): not the apply link, which
+        reading a posting never uses (read_description: the posting's own address, or else the job's)."""
         due = "(description IS NULL OR (description = '' AND reading IS NOT NULL AND reading_version IS DISTINCT FROM %s))"
         where = f"{due} AND origin = %s" if origin else f"{due} AND %s = ''"
         mine, values = part.where("job_url")
-        return self._jobs(f"{where} AND {mine} ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s",
-                          self.version, origin, *values, most, every=True)
+        rows = self.db.execute(
+            f"""SELECT title, companies.name AS company, location, job_url, source, posted, detail_url
+                FROM jobs JOIN companies ON companies.id = company_id
+                WHERE closed IS NULL AND {where} AND {mine} ORDER BY description IS NULL DESC, jobs.id DESC LIMIT %s""",
+            (self.version, origin, *values, most))
+        return [Job(r["title"], r["company"], r["location"], r["job_url"], r["job_url"], r["source"],
+                    r["posted"], detail_url=r["detail_url"]) for r in rows]
 
     def described(self, job: Job) -> None:
         """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""

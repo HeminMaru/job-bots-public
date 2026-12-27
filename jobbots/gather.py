@@ -35,7 +35,7 @@ from .portals import (
 )
 from .scope import Scope
 from .screen import plain
-from .store import AGAIN, DAILY, HOUR, Saved, Store
+from .store import AGAIN, DAILY, HOUR, PER_LIST, Saved, Store
 
 GOOGLE = "google:"
 _OVERLAP = 3 * HOUR  # jobs can show up on a portal a little after their time of posting
@@ -367,7 +367,7 @@ class Run:
     def _read_new(self, origin: str = "") -> None:
         """Open the postings that have a fitting title, place and date, to see what they ask for. Those of one list
         just saved, or (the upkeep's) this part's share of all that earlier runs could not read."""
-        unread = self.store.unread(origin) if origin else self.store.unread("", self._share(_UNREAD_ROUND), self.part)
+        unread = self.store.unread(origin, PER_LIST) if origin else self.store.unread("", self._share(_UNREAD_ROUND), self.part)
         for job in unread:
             # A careers page or BambooHR's list may not say when a job was posted, while the posting itself does.
             undated = not job.posted and job.source in ("careers page", "bamboohr")

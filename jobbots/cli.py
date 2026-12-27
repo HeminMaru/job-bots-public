@@ -20,7 +20,7 @@ from .gather import Run
 from . import plan
 from .reading import VERSION, read
 from .scope import Scope, load_scope
-from .store import GONE_DAYS, Store, received
+from .store import GONE_DAYS, Store, received, received_by
 
 HERE = Path(__file__).parent.parent
 KEY_FILE = HERE / "serpapi.key"
@@ -72,7 +72,7 @@ def run(url: str, scope: Scope, lines: list[str], team: set[str], within: float 
     store = Store(url, date.today(), scope, VERSION, read)
     begun, work = time.time(), None
     # With the bytes the database sent this run: Neon's free plan sends 5 GB a month (see plan.py).
-    log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, {**(stats or _github()), "db_bytes": received()})  # noqa: E731
+    log = lambda outcome, stats=None: store.keep_log(team, str(part), begun, outcome, {**(stats or _github()), "db_bytes": received(), "db_bytes_by": received_by()})  # noqa: E731
     try:
         mine = store.claim(team, EVERY, str(part))
         if busy := team - mine:
