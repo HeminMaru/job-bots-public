@@ -408,16 +408,15 @@ def test_a_save_undone_by_a_deadlock_is_made_again_whole(opened, clock, monkeypa
     store = opened()
     store.save("x", Found([job(1, posted=clock.ago(1))]))
     monkeypatch.setattr("jobbots.store.time.sleep", lambda seconds: None)
-    real, collided = store._save_jobs, []
+    real, collided = store._turn, []
 
-    def collides_once(*args, **kw):
-        saved = real(*args, **kw)  # the work is done, then Postgres undoes it
+    def collides_once():
+        real()  # its turn comes, then Postgres undoes the save
         if not collided:
             collided.append(True)
             raise psycopg.errors.DeadlockDetected("deadlock detected")
-        return saved
 
-    monkeypatch.setattr(store, "_save_jobs", collides_once)
+    monkeypatch.setattr(store, "_turn", collides_once)
     assert store.save("x", Found([job(1, posted=clock.ago(1)), job(2, posted=clock.ago(1))], full=True)) == 1
     assert collided and sorted(j.job_url for j in visible(store)) == ["https://a.co/1", "https://a.co/2"]
 
@@ -426,13 +425,33 @@ def test_a_save_that_keeps_colliding_is_given_up(opened, clock, monkeypatch):
     store = opened()
     monkeypatch.setattr("jobbots.store.time.sleep", lambda seconds: None)
 
-    def collides(*args, **kw):
+    def collides():
         raise psycopg.errors.DeadlockDetected("deadlock detected")
 
-    monkeypatch.setattr(store, "_save_jobs", collides)
+    monkeypatch.setattr(store, "_turn", collides)
     with pytest.raises(psycopg.errors.DeadlockDetected):
         store.save("x", Found([job(1, posted=clock.ago(1))]))
     assert visible(store) == [] and store.last_read("x").at == 0
+
+
+def test_a_save_the_database_stops_halfway_leaves_nothing_behind(opened, clock, monkeypatch):
+    """What changes jobs goes to the database in one go: if the database stops it halfway, none of it is kept, and
+    the next save works as usual."""
+    store = opened()
+    real = store._turn
+
+    def fails_in_the_database():
+        real()
+        store.db.execute("UPDATE jobs SET title = 'changed'")
+        store.db.execute("SELECT 1 / 0")
+
+    store.save("x", Found([job(1, posted=clock.ago(1))]))
+    monkeypatch.setattr(store, "_turn", fails_in_the_database)
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        store.save("x", Found([job(2, posted=clock.ago(1))], full=True))
+    monkeypatch.setattr(store, "_turn", real)
+    assert titles(store) == ["Security Analyst"] and store.last_read("x").at > 0
+    assert store.save("x", Found([job(1, posted=clock.ago(1)), job(2, posted=clock.ago(1))], full=True)) == 1
 
 
 def test_saves_of_bots_working_side_by_side_take_turns(opened, clock):

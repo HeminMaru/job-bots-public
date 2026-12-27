@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 import psycopg
+from psycopg import pq
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -211,6 +212,7 @@ class Store:
         self.scope = scope or Scope()
         self.version = version
         self.read = read
+        self._incoming = False  # whether this connection's table for lists being saved exists (see _ready)
         self.oldest = (today - timedelta(days=self.scope.skip_days)).isoformat() if self.scope.skip_days else ""
         self.today = today
         self.last_save = Saved()
@@ -258,6 +260,23 @@ class Store:
         with self.db.transaction():
             self._turn()
             yield
+
+    @contextmanager
+    def _at_once(self) -> Iterator[None]:
+        """A transaction sent to the database in one go (a pipeline): all of it done, or none, after one trip across
+        the network instead of one for each statement. The results of its statements can be read after the block."""
+        try:
+            with self.db.pipeline():
+                self.db.execute("BEGIN")
+                try:
+                    yield
+                except BaseException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                self.db.execute("COMMIT")
+        finally:
+            if self.db.info.transaction_status == pq.TransactionStatus.INERROR:  # the database undid it (a deadlock, say)
+                self.db.execute("ROLLBACK")
 
     def _turn(self) -> None:
         """Wait, in a transaction, for its turn among the writes that touch many jobs (see SAVE_LOCK); it lasts until
@@ -577,65 +596,32 @@ class Store:
         raise AssertionError("not reached")
 
     def _save(self, origin: str, found: Found, back: bool, now: float, before: Read, since: str) -> int:
-        """`save`, in one transaction: all of it is saved, or none. Only the statements that change jobs wait their
-        turn (SAVE_LOCK): a list is made ready in the database first, while other runs save theirs, since every bot
-        of every job shares that turn."""
-        new = 0
-        with self.db.transaction():
-            if found.jobs is None:
+        """`save`. The list is first made ready in a table of this connection's own (incoming), while other runs save
+        theirs. Then what changes jobs is one transaction, all of it saved or none, sent to the database in one go
+        (a pipeline): every bot of every job waits for the same turn to change jobs (SAVE_LOCK), so a turn must last
+        only as long as the database takes to run it, not the trips across the network between its statements."""
+        listed = None if found.jobs is None else [j for j in found.jobs if self.scope.covers(j.location)]
+        close = found.complete and found.full
+        ready = self._ready(listed, now) if listed is not None and (listed or close) else None
+        if ready is None and not found.full and not found.complete:
+            return 0
+        one, renames = ready or ({}, [])
+        values = {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN, "version": self.version}
+        counted = closing = None
+        with self._at_once():
+            self._turn()
+            for company, name in renames:
+                self._rename(company, name)
+            if listed is None:
                 if found.full:
-                    self._turn()
                     self.db.execute("UPDATE jobs SET last_seen = %s WHERE origin = %s AND closed IS NULL AND last_seen < %s",
                                     (now, origin, now - _SEEN_AGAIN))
-            else:
-                listed = [j for j in found.jobs if self.scope.covers(j.location)]
-                new = self._save_jobs(origin, listed, now, since, close=found.complete and found.full)
-            if found.complete:
-                self.db.execute(
-                    """INSERT INTO reads VALUES (%s, %s, %s, %s)
-                       ON CONFLICT (origin) DO UPDATE SET at = excluded.at, back_at = excluded.back_at, tag = excluded.tag""",
-                    (origin, now, now if back else before.back_at, found.tag))
-        return new
-
-    def _save_jobs(self, origin: str, jobs: list[Job], now: float, since: str, close: bool) -> int:
-        """Save a list in one go, since a trip to the database for each job would take hours."""
-        one: dict[str, Job] = {}
-        for j in jobs:
-            if j.job_url not in one or j.text or not one[j.job_url].text:
-                one[j.job_url] = j
-        if not one and not close:
-            return 0
-        self.db.execute("""CREATE TEMP TABLE incoming (job_url TEXT, title TEXT, company_id INTEGER, location TEXT, posted TEXT, posted_at FLOAT8,
-                           fits BOOLEAN, apply_url TEXT, source TEXT, detail_url TEXT, description TEXT, seen FLOAT8, sure BOOLEAN, old BOOLEAN,
-                           reading TEXT, key UUID PRIMARY KEY GENERATED ALWAYS AS (md5(job_url)::uuid) STORED) ON COMMIT DROP""")
-        renames: list[tuple[int, str]] = []
-        companies = self._company_ids({j.company for j in one.values()}, renames)
-        with self.db.cursor().copy("COPY incoming FROM STDIN") as copy:
-            for j in one.values():
-                title = _clean(" ".join(html.unescape(j.title).split()))
-                day, moment = posted_moment(j.posted, self.today)
-                fits = self.scope.wants(title)
-                link, apply = _clean(j.job_url), _clean(j.apply_url)
-                # Every job's description is worked out (digest), then only what it says is kept: the text of all would
-                # make the database many times larger.
-                copy.write_row((
-                    link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
-                    _clean(j.detail_url), _clean(plain(j.text)) if j.text else None, j.seen or now,
-                    j.direct and j.seen is None, bool(day) and day[:10] < self.oldest, None))
-        # Jobs past the age limit or elsewhere, which are not saved again: the database knows them, no run needs to.
-        self.db.execute("DELETE FROM incoming i USING too_old t WHERE t.job_url = i.job_url")
-        if self.read:
-            self._work_out(one)
-        self.db.execute("ANALYZE incoming")
-        # Only now, with the list ready, wait for the turn to change jobs (other runs save meanwhile).
-        self._turn()
-        for company, name in renames:
-            self._rename(company, name)
-        # An employer's own date shows that a list had it wrong.
-        self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
-        self.db.execute("UPDATE jobs SET last_seen = i.seen, closed = NULL FROM incoming i WHERE i.old AND md5(jobs.job_url)::uuid = i.key")
-        # A job keeps its first date, and its place once the description has been read.
-        counted = self.db.execute(
+            elif ready is not None:
+                # An employer's own date shows that a list had it wrong.
+                self.db.execute("DELETE FROM jobs USING incoming i WHERE i.old AND i.sure AND md5(jobs.job_url)::uuid = i.key")
+                self.db.execute("UPDATE jobs SET last_seen = i.seen, closed = NULL FROM incoming i WHERE i.old AND md5(jobs.job_url)::uuid = i.key")
+                # A job keeps its first date, and its place once the description has been read.
+                counted = self.db.execute(
             """WITH saved AS (
                 INSERT INTO jobs (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, origin, detail_url, description,
                                   first_seen, last_seen, reading, reading_version)
@@ -669,16 +655,57 @@ class Store:
                    OR (coalesce(jobs.description, '') = '' AND jobs.reading_version IS DISTINCT FROM %(version)s AND excluded.description IS NOT NULL)
                 RETURNING xmax = 0 AS new, fits)
                SELECT count(*) FILTER (WHERE new) AS n, count(*) FILTER (WHERE new AND fits) AS fits FROM saved""",
-            {"origin": origin, "now": now, "since": since, "oldest": self.oldest, "again": _SEEN_AGAIN, "version": self.version},
-        ).fetchone()
-        new, closed = counted["n"], 0
-        if close:
-            closed = self.db.execute(
-                """UPDATE jobs SET closed = %s, last_seen = %s WHERE origin = %s AND closed IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.key = md5(jobs.job_url)::uuid)""", (self.today.isoformat(), now, origin)).rowcount
-        self.last_save = Saved(len(one), new, counted["fits"], closed)
-        self.db.execute("DROP TABLE incoming")
-        return new
+                    values)
+                if close:
+                    closing = self.db.execute(
+                        """UPDATE jobs SET closed = %s, last_seen = %s WHERE origin = %s AND closed IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.key = md5(jobs.job_url)::uuid)""", (self.today.isoformat(), now, origin))
+            if found.complete:
+                self.db.execute(
+                    """INSERT INTO reads VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (origin) DO UPDATE SET at = excluded.at, back_at = excluded.back_at, tag = excluded.tag""",
+                    (origin, now, now if back else before.back_at, found.tag))
+        if counted is None:
+            return 0
+        row = counted.fetchone()
+        self.last_save = Saved(len(one), row["n"], row["fits"], closing.rowcount if closing else 0)
+        return row["n"]
+
+    def _ready(self, jobs: list[Job], now: float) -> tuple[dict[str, Job], list[tuple[int, str]]] | None:
+        """Make a list ready to save, in this connection's own table (incoming), without waiting for a turn: each job
+        once, past the age limit or not, with its company, and its description worked out (see _work_out). None if
+        there is nothing to save. Also the companies to give neater names, in the turn."""
+        one: dict[str, Job] = {}
+        for j in jobs:
+            if j.job_url not in one or j.text or not one[j.job_url].text:
+                one[j.job_url] = j
+        if not self._incoming:
+            self.db.execute("""CREATE TEMP TABLE IF NOT EXISTS incoming (job_url TEXT, title TEXT, company_id INTEGER, location TEXT, posted TEXT,
+                               posted_at FLOAT8, fits BOOLEAN, apply_url TEXT, source TEXT, detail_url TEXT, description TEXT, seen FLOAT8,
+                               sure BOOLEAN, old BOOLEAN, reading TEXT, key UUID PRIMARY KEY GENERATED ALWAYS AS (md5(job_url)::uuid) STORED)""")
+            self._incoming = True
+        self.db.execute("TRUNCATE incoming")
+        renames: list[tuple[int, str]] = []
+        companies = self._company_ids({j.company for j in one.values()}, renames)
+        with self.db.cursor().copy("COPY incoming (job_url, title, company_id, location, posted, posted_at, fits, apply_url, source, detail_url, "
+                                   "description, seen, sure, old, reading) FROM STDIN") as copy:
+            for j in one.values():
+                title = _clean(" ".join(html.unescape(j.title).split()))
+                day, moment = posted_moment(j.posted, self.today)
+                fits = self.scope.wants(title)
+                link, apply = _clean(j.job_url), _clean(j.apply_url)
+                # Every job's description is worked out (digest), then only what it says is kept: the text of all would
+                # make the database many times larger.
+                copy.write_row((
+                    link, title, companies[j.company], _clean(j.location), day, moment, fits, apply if apply != link else None, j.source,
+                    _clean(j.detail_url), _clean(plain(j.text)) if j.text else None, j.seen or now,
+                    j.direct and j.seen is None, bool(day) and day[:10] < self.oldest, None))
+        # Jobs past the age limit or elsewhere, which are not saved again: the database knows them, no run needs to.
+        self.db.execute("DELETE FROM incoming i USING too_old t WHERE t.job_url = i.job_url")
+        if self.read:
+            self._work_out(one)
+        self.db.execute("ANALYZE incoming")
+        return one, renames
 
     def _work_out(self, one: dict[str, Job]) -> None:
         """Work out what the descriptions of a list say, here, for the jobs that need it (new, or worked out by older
@@ -719,14 +746,22 @@ class Store:
     def described(self, job: Job) -> None:
         """Keep a description, and what else the posting told, for good. Reading it also showed that the job is open."""
         day, moment = posted_moment(job.posted, self.today)
-        with self._writing():  # a neater company name changes all its jobs
-            if (day and day[:10] < self.oldest) or not self.scope.covers(job.location):
+        if (day and day[:10] < self.oldest) or not self.scope.covers(job.location):
+            with self._at_once():
                 self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
                 self.db.execute(f"DELETE FROM jobs WHERE {_AT}", (job.job_url,))
-            company = self._company_ids({job.company})[job.company]
-            text, location = _clean(job.text), _clean(job.location)
-            # Worked out here, so that the text never has to come back from the database (see digest).
-            reading = json.dumps(self.read(job.title, location, text)) if self.read and text else None
+            return
+        renames: list[tuple[int, str]] = []
+        company = self._company_ids({job.company}, renames)[job.company]
+        text, location = _clean(job.text), _clean(job.location)
+        # Worked out here, so that the text never has to come back from the database (see digest).
+        reading = json.dumps(self.read(job.title, location, text)) if self.read and text else None
+        # One job changes, which needs no turn among the saves; a neater company name changes all its jobs, which does.
+        with self._at_once():
+            if renames:
+                self._turn()
+                for company_id, name in renames:
+                    self._rename(company_id, name)
             self.db.execute(
                 f"""UPDATE jobs SET description = %s, company_id = %s, location = %s, posted = %s, last_seen = %s,
                        posted_at = CASE WHEN posted = %s THEN coalesce(posted_at, %s) ELSE %s END,
