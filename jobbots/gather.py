@@ -171,7 +171,8 @@ class Run:
         for name in PORTALS:
             if name in self.team:
                 for part in PORTALS[name].parts(self.scope):
-                    if part not in crowded:
+                    # A portal split in parts (plan.py) shares its searches between them, as a system its boards.
+                    if part not in crowded and self.part.holds(f"{name} {part}"):
                         self._portal(name, part)
         if not self._lists:
             self._boards()

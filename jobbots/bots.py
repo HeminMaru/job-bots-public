@@ -74,7 +74,7 @@ class Part:
 
 
 WHOLE = Part()
-SPLITTABLE = (*BOARD_BOTS, UPKEEP)  # bots whose work can be shared by parts
+SPLITTABLE = (*BOARD_BOTS, UPKEEP, *PORTALS)  # bots whose work can be shared by parts: boards, postings, searches
 
 AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1, "himalayas": 1, "jobicy": 1,
            "bamboohr": 3, "companies": 6}

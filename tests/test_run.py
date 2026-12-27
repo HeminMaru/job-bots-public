@@ -2,6 +2,7 @@
 
 import threading
 import time
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -289,6 +290,23 @@ def test_jobs_outside_the_field_wait_while_the_database_is_nearly_full(url, monk
     monkeypatch.setattr(Store, "size", lambda self: 900 * 2**20)  # past four fifths of it
     run = run_once(store, scope, {"nlx"})
     assert asked[2:] == ["title:(cyber)"] and "nearly full (900 of 1024 MB)" in run.crew.notes[0]
+
+
+def test_the_parts_of_a_portal_share_its_searches(url, monkeypatch, clock):
+    """Split in parts (plan.py), a portal's searches are shared between them: each asked once, by one part."""
+    asked, every = [], [f"title:(search {n})" for n in range(10)]  # long lists of titles make several searches
+    monkeypatch.setattr(gather, "read_portal", lambda name, part, ask: asked.append(part) or Found([]))
+    monkeypatch.setitem(gather.PORTALS, "nlx", replace(gather.PORTALS["nlx"], parts=lambda scope: every))
+    scope = Scope(titles=["cyber"], skip_days=21)
+    store = Store(url, date.fromisoformat(clock.ago(0)), scope)
+    shares = []
+    for k in (1, 2):
+        asked.clear()
+        run = Run(scope, [], store, {"nlx"}, "", bots.Part(k, 2))
+        run.start()
+        run.crew.run(lambda: None, 60)
+        shares.append(list(asked))
+    assert sorted(shares[0] + shares[1]) == sorted(every) and all(shares) and not set(shares[0]) & set(shares[1])
 
 
 # Runs with Google.

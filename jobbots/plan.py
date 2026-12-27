@@ -41,9 +41,10 @@ LONGEST_WAIT = 300.0  # minutes the plan job waits for a round that is due soon 
 _GAIN = 0.02  # another part must shorten the round by this much of its length, to be worth another machine
 
 # How many parts a bot may be split in. Workday makes each reader go slowly, and each company has a site of its own;
-# Oracle and BambooHR too. The other systems serve every company from one site, which each part would ask at once.
+# Oracle and BambooHR too. The other systems serve every company from one site, which each part would ask at once;
+# so does a portal, whose parts share its searches (the exchange, nlx) or lists (newgrad).
 MOST_PARTS = {"workday": 32, "oracle": 4, "bamboohr": 4, UPKEEP: 3, "greenhouse": 2, "lever": 2, "ashby": 2,
-              "workable": 2, "smartrecruiters": 2, "paylocity": 2}
+              "workable": 2, "smartrecruiters": 2, "paylocity": 2, "nlx": 2, "newgrad": 2}
 
 # Minutes of work, before the run log knows better: what each bot would take alone to read all its boards.
 GUESS = {"workday": 900.0, "greenhouse": 120.0, "ashby": 90.0, "paylocity": 90.0, "lever": 60.0, UPKEEP: 60.0,

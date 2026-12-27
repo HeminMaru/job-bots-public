@@ -295,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--every", type=seconds, metavar="TIME", help="keep running, and start again this long after each start, such as 2h")
     parser.add_argument("--bot", action="append", choices=EVERY, metavar="NAME", help=f"run only this bot; repeat for several: {', '.join(EVERY)}")
     parser.add_argument("--part", type=part, default=WHOLE, metavar="K/N", help="do only the K-th of N shares of the work, such as 3/8, "
-                        "while other runs do the others (company-board bots and the upkeep only)")
+                        "while other runs do the others (hiring systems, portals and the upkeep only)")
     parser.add_argument("--gap", type=seconds, default=0, metavar="TIME", help="do nothing if the same bots began a run less than this long ago, "
                         "such as 3h45m; for a schedule that tries more often than it needs to, so that a skipped turn is made up soon")
     parser.add_argument("--plan", action="store_true", help="plan the next round for GitHub (when it is due, its jobs the longest first, the "
@@ -324,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     lines = [s for x in text.splitlines() if (s := x.strip()) and not s.startswith("#")]
     team = set(args.bot or EVERY)
     if args.part.of > 1 and not team <= set(SPLITTABLE):
-        parser.error("--part shares company boards or the upkeep's postings: give only --bot names of hiring systems, or upkeep")
+        parser.error("--part shares boards, postings or searches: give only --bot names of hiring systems, portals, or upkeep")
     while True:
         begun = time.time()
         try:
