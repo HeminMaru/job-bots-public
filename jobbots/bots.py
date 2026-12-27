@@ -6,9 +6,11 @@ Dice and ZipRecruiter forbid bots, so none of them does.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from queue import Empty, PriorityQueue, SimpleQueue
 
@@ -46,6 +48,24 @@ BOTS = tuple(dict.fromkeys((*BOARD_BOTS, *PORTALS, "google", "companies")))
 UPKEEP = "upkeep"
 EVERY = (*BOTS, UPKEEP)  # what --bot may name; a run without --bot does all of it
 # How many requests at once each site gets, if not two, and how many seconds apart each of them is.
+
+@dataclass(frozen=True)
+class Part:
+    """One of several GitHub jobs that share a hiring system's boards between them, so that together they read all of
+    them sooner. Each board falls to one part, the same one every run (by a hash of its address)."""
+
+    number: int = 1
+    of: int = 1
+
+    def holds(self, origin: str) -> bool:
+        return self.of == 1 or int(hashlib.md5(origin.encode()).hexdigest(), 16) % self.of == self.number - 1
+
+    def __str__(self) -> str:
+        return f"{self.number}/{self.of}" if self.of > 1 else ""
+
+
+WHOLE = Part()
+
 AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1, "himalayas": 1, "jobicy": 1,
            "bamboohr": 3, "companies": 6}
 # Workable turns away quick readers. Every Paylocity board is on one site.

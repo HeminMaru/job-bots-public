@@ -9,7 +9,7 @@ from conftest import visible
 
 from jobbots import boards, bots, cli, gather, pages, reading, search
 from jobbots.boards import Board
-from jobbots.bots import EVERY, Crew, read_lead
+from jobbots.bots import EVERY, Crew, Part, read_lead
 from jobbots.core import FetchError, Job, name_key
 from jobbots.gather import Run
 from jobbots.portals import Found, Lead
@@ -499,3 +499,48 @@ def test_the_workday_bot_on_its_own_works_through_every_due_site(url, monkeypatc
     store.db.execute("DELETE FROM reads WHERE origin = 'bot workday'")
     run_once(store, scope, {"workday"})
     assert sorted(read) == sorted(hosts)
+
+
+def test_the_parts_of_a_split_bot_share_its_boards_and_work_side_by_side(url, monkeypatch, clock):
+    """Each board falls to exactly one part, the same every run, and the parts' runs never stop one another."""
+    parts = [Part(k, 8) for k in range(1, 9)]
+    origins = [f"bot workday host{n}.wd1.myworkdayjobs.com Ext" for n in range(400)]
+    assert all(sum(p.holds(o) for p in parts) == 1 for o in origins)
+    assert min(sum(p.holds(o) for o in origins) for p in parts) > 20  # roughly even
+
+    store = Store(url, date.fromisoformat(clock.ago(0)))
+    assert store.claim({"workday"}, EVERY, "1/8") == {"workday"}
+    other = Store(url, date.fromisoformat(clock.ago(0)))
+    assert other.claim({"workday"}, EVERY, "2/8") == {"workday"}  # another part goes ahead
+    assert other.claim({"workday"}, EVERY, "1/8") == set()  # the same part never twice
+    other.close()
+
+    read = []
+    monkeypatch.setattr(gather, "read_lead", lambda lead, *_: read.append(lead.board.host) or Found([]))
+    scope = Scope(titles=["security"], skip_days=21)
+    hosts = [f"c{n}.wd1.myworkdayjobs.com" for n in range(40)]
+    store.add_leads([Lead(Board("workday", "Ext", h), interest=1) for h in hosts])
+    for p in (Part(1, 2), Part(2, 2)):
+        run = Run(scope, [], store, {"workday"}, "", p)
+        run.start()
+        run.crew.run(lambda: None, 60)
+        run.finish()
+    assert sorted(read) == sorted(hosts)  # every board once, by one part or the other
+
+
+def test_a_run_too_soon_after_the_last_does_nothing(site, url, capsys):
+    """The schedule tries every hour; a bot works only when its last run began long enough ago."""
+    scope = Scope(titles=["security"])
+    assert cli.run(url, scope, [], {"companies"}, gap=3600) == 0
+    assert "not needed" not in capsys.readouterr().out
+    assert cli.run(url, scope, [], {"companies"}, gap=3600) == 0
+    assert "so this one is not needed" in capsys.readouterr().out
+    assert cli.run(url, scope, [], {"companies"}, gap=3600, part=Part(1, 2)) == 0  # each part keeps its own turn
+    assert "not needed" not in capsys.readouterr().out
+
+
+def test_only_company_board_bots_can_be_split():
+    with pytest.raises(SystemExit):
+        cli.main(["--bot", "google", "--part", "1/2"])
+    with pytest.raises(SystemExit):
+        cli.main(["--bot", "workday", "--part", "3/2"])

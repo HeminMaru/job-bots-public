@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from . import search
 from .boards import Board, describe, find_boards, guess_boards, read_if_changed, rest_workday, workday_blocked
-from .bots import PLACES, UPKEEP, Crew, read_lead
+from .bots import PLACES, UPKEEP, WHOLE, Crew, Part, read_lead
 from .core import FetchError, Job, name_key
 from .links import GUID, employer_link, on_own_board, same_title
 from .pages import is_open, read_page, read_posting, sap_jobs
@@ -119,8 +119,10 @@ def still_open(job: Job) -> bool | None:
 class Run:
     """What is wanted, who is working on it, and what is still to be done."""
 
-    def __init__(self, scope: Scope, lines: list[str], store: Store, team: set[str], key: str) -> None:
+    def __init__(self, scope: Scope, lines: list[str], store: Store, team: set[str], key: str, part: Part = WHOLE) -> None:
         self.scope, self.lines, self.store, self.team, self.key = scope, lines, store, team, key
+        self.part = part  # of the boards, when several runs share them
+        self._mark = f" {part}" if part.of > 1 else ""  # in the names of what each part remembers for itself
         self.crew = Crew()
         self.oldest = oldest_moment(scope.skip_days)
         self.direct = store.boards_read()
@@ -167,7 +169,7 @@ class Run:
     def finish(self) -> None:
         self.crew.stop()
         if workday_blocked() and time.time() - self._refused >= _WORKDAY_REST:
-            self.store.keep_note("workday_refused", time.time())
+            self.store.keep_note("workday_refused", time.time())  # all parts rest: they may look like one reader to Workday
 
     def _due(self, origin: str, seconds: float = DAILY) -> bool:
         return time.time() - self.store.last_read(origin).at > seconds
@@ -240,7 +242,8 @@ class Run:
         """Read the company boards, now that the lists have shown which are worth it."""
         listed = {x.origin: x for x in self._listed}
         for system in _READ_ALL:
-            due = [x for x in self.store.leads(system) if system in self.team or ("companies" in self.team and x.origin in listed)]
+            due = [x for x in self.store.leads(system)
+                   if self.part.holds(x.origin) and (system in self.team or ("companies" in self.team and x.origin in listed))]
             for lead in due:
                 self._board(lead)
         for system in BY_COMPANY:
@@ -248,17 +251,18 @@ class Run:
                 self._find_boards(system)
         if workday_blocked():
             return
-        mine = [x for x in listed.values() if x.board.system == "workday" and self._wanted(x) and self._due(x.origin, AGAIN)]
+        mine = [x for x in listed.values()
+                if x.board.system == "workday" and self.part.holds(x.origin) and self._wanted(x) and self._due(x.origin, AGAIN)]
         random.shuffle(mine)  # so that after a refusal the same ones are not always left
         self._sites = [(x, self.scope.workday_searches or self.scope.titles) for x in mine]
         alone = self.team <= {"workday"}  # the Workday bot in a run of its own (each bot is its own job)
-        if "workday" in self.team and (alone or self._due("bot workday", _WORKDAY_EVERY)):
+        if "workday" in self.team and (alone or self._due("bot workday" + self._mark, _WORKDAY_EVERY)):
             # The other Workday sites, those with jobs in the field and the most promising first (store.leads). On its
             # own, the bot works through them for all of its run, at Workday's slow pace; sharing a run, for a while.
             quick = self.scope.workday_quick or self.scope.titles
-            self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed]
+            self._sites += [(x, quick) for x in self.store.leads("workday") if x.origin not in listed and self.part.holds(x.origin)]
             self._deadline = self.crew.deadline if alone else time.monotonic() + _WORKDAY_SECONDS
-            self.store.save("bot workday", Found([]))
+            self.store.save("bot workday" + self._mark, Found([]))
         self._next_site()
 
     def _find_boards(self, system: str) -> None:

@@ -2,30 +2,41 @@
 # extra companies (companies.txt) stay in the private repository HeminMaru/job-bots, fetched with a read-only key.
 #
 # Each job board has a bot of its own, in a GitHub job of its own, all at the same time: a slow board never holds up
-# the others, and one that fails stops only itself. "upkeep" does what all share: deletes jobs past the age limit,
+# the others, and one that fails stops only itself. Workday, the slowest by far (it makes readers go slowly), is split in
+# 8 parts, each reading its own eighth of the boards, so that all of them are read in about 2 hours. "upkeep" does what all share: deletes jobs past the age limit,
 # opens descriptions earlier runs could not, checks which jobs closed and follows job-board links to the employer.
 # Once a server runs the bots, turn this off: gh workflow disable bots
 name: bots
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 */4 * * *"  # every 4 hours (UTC); GitHub may start a run late when it is busy, or skip one
-      # (if timed runs stop altogether, a push that changes this file makes GitHub read the schedule again)
+    # Every hour, though each bot only works if its last run began 3 hours 45 minutes ago or more (--gap): so a bot
+    # works about every 4 hours, and when GitHub starts a timed run late or skips one, the next hour makes it up.
+    - cron: "17 * * * *"  # (UTC; if timed runs stop altogether, a push that changes this file makes GitHub read it again)
 permissions:
   contents: read
 jobs:
   bot:
-    name: ${{ matrix.bot }}
+    name: ${{ matrix.bot }}${{ matrix.part && format(' {0}', matrix.part) || '' }}
     runs-on: ubuntu-latest
     # Each bot works for as long as it has work, up to GitHub's limit of 6 hours a job. A bot whose last run is still
     # going waits for it (a newer turn takes the place of one already waiting), while the other bots go ahead.
-    concurrency: bot-${{ matrix.bot }}
+    concurrency: bot-${{ matrix.bot }}${{ matrix.part && format('-{0}', matrix.part) || '' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false  # one board's trouble stops no other
       matrix:
-        bot: [greenhouse, lever, ashby, workable, smartrecruiters, bamboohr, paylocity, workday, oracle, opendata, boardlists, newgrad,
+        bot: [greenhouse, lever, ashby, workable, smartrecruiters, bamboohr, paylocity, oracle, opendata, boardlists, newgrad,
               nlx, isaca, amazon, jazzhr, himalayas, jobicy, google, companies, upkeep]
+        include:
+          - {bot: workday, part: 1/8}
+          - {bot: workday, part: 2/8}
+          - {bot: workday, part: 3/8}
+          - {bot: workday, part: 4/8}
+          - {bot: workday, part: 5/8}
+          - {bot: workday, part: 6/8}
+          - {bot: workday, part: 7/8}
+          - {bot: workday, part: 8/8}
     steps:
       - uses: actions/checkout@v4
       - name: settings from the private repository
@@ -43,7 +54,10 @@ jobs:
         with: {python-version: "3.12", cache: pip}
       - run: pip install -r requirements.txt
       # --public-log: anyone can read these logs, so they name no company or site; the notes stay in the database.
-      - run: python -u -m jobbots --bot ${{ matrix.bot }} --within 340m --public-log  # stops in time to save before GitHub's 6 hours
+      # --within: stops in time to save before GitHub's 6 hours. --gap: see the schedule above.
+      - run: >-
+          python -u -m jobbots --bot ${{ matrix.bot }} ${{ matrix.part && format('--part {0}', matrix.part) || '' }}
+          --within 340m --gap 225m --public-log
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}

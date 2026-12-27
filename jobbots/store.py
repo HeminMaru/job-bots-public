@@ -152,6 +152,11 @@ def _clean(text: str) -> str:
     return text.replace("\0", "").encode("utf-8", "replace").decode()
 
 
+def _run_name(bots: Iterable[str], part: str) -> str:
+    """The note that keeps the summary of the latest run of these bots."""
+    return " ".join(["run", *sorted(bots), *([part] if part else [])])
+
+
 class Store:
     """Used from one thread only. Each method is one transaction."""
 
@@ -178,13 +183,22 @@ class Store:
             self._mark_titles()
             self._merge_companies()
 
-    def claim(self, team: Iterable[str], every: Iterable[str]) -> set[str]:
+    def claim(self, team: Iterable[str], every: Iterable[str], part: str = "") -> set[str]:
         """Those of the team's bots that no other run is working with, now claimed for this one. Bots of different
-        job boards can work side by side (one GitHub job each); the same bot never twice at once. A claim ends when
-        the store is closed. `every` is the list of all bots, which gives each its lock number."""
+        job boards can work side by side (one GitHub job each); the same bot never twice at once, though each part
+        of a bot split in parts ("3/8") works beside the others. A claim ends when the store is closed. `every` is
+        the list of all bots, which gives each its lock number."""
         number = {name: n for n, name in enumerate(every)}
+        if part:
+            k, n = map(int, part.split("/"))
+            number = {name: 1000 + x * 64 + k for name, x in number.items()}
         sql = "SELECT pg_try_advisory_lock(%s, %s) AS mine"
         return {name for name in sorted(team) if self.db.execute(sql, (_BOT_LOCKS, number[name])).fetchone()["mine"]}
+
+    def last_began(self, bots: Iterable[str], part: str = "") -> float:
+        """When the latest run of these bots (this part of them) began, or 0."""
+        run = self.note(_run_name(bots, part))
+        return run["began"] if run else 0.0
 
     @contextmanager
     def _writing(self) -> Iterator[None]:
@@ -276,12 +290,12 @@ class Store:
     def keep_note(self, name: str, value: object) -> None:
         self.db.execute("INSERT INTO notes VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET value = excluded.value", (name, Jsonb(value)))
 
-    def keep_run(self, bots: Iterable[str], summary: dict) -> None:
+    def keep_run(self, bots: Iterable[str], summary: dict, part: str = "") -> None:
         """Keep this run's summary, and make last_run (which the portal reads) the sum of the latest run of each set
         of bots: the latest end, the problems of all, and the totals as they are now."""
         with self.db.transaction():
             self.db.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))
-            self.keep_note("run " + " ".join(sorted(bots)), summary)
+            self.keep_note(_run_name(bots, part), summary)
             # Sets of bots that have not run for two days (a changed schedule) no longer count.
             runs = [r["value"] for r in self.db.execute("SELECT value FROM notes WHERE name LIKE 'run %%'")
                     if r["value"]["ended"] > time.time() - 2 * DAY]
