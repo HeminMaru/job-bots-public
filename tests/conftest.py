@@ -53,6 +53,7 @@ def alone(monkeypatch):
     core._robots.clear()
     boards._workday_blocked.clear()
     boards._workday_refused.clear()
+    boards._workday_streak = 0
 
 
 @pytest.fixture

@@ -29,11 +29,12 @@ BROAD_MAX = 40  # results to read for each of a profile's broad searches
 _ORACLE_PAGE = 200  # the most that Oracle gives at once
 
 WORKDAY_COOL = 30  # seconds of quiet after a Workday site turns the bots away, before the next request
-BROAD_REFUSAL = 3  # different Workday sites turning the bots away in one run: Workday itself is, so stop asking
+BROAD_REFUSAL = 10  # Workday sites turning the bots away back to back, with no normal answer between: Workday itself is
 
 _workday_turn = threading.Lock()
 _workday_blocked = threading.Event()
 _workday_refused: set[str] = set()  # Workday sites that turned the bots away during this run
+_workday_streak = 0  # refusals since the last normal answer from Workday
 
 
 def rest_workday() -> None:
@@ -47,8 +48,10 @@ def workday_blocked() -> bool:
 
 def _ask_workday(url: str, body: dict | None = None) -> dict:
     """One request at a time for all Workday sites, which share one limit. A site that turns the bots away is left
-    alone for the rest of the run (one company may guard its site more than others do); when several different
-    sites do, Workday itself is refusing, and the run asks it nothing more. After each refusal it waits a while."""
+    alone for the rest of the run (one company may guard its site more than others do); when BROAD_REFUSAL sites do
+    back to back, with no normal answer between, Workday itself is refusing, and the run asks it nothing more. After
+    each refusal it waits a while."""
+    global _workday_streak  # noqa: PLW0603 - shared by all Workday requests of the run, like the lock
     host = url.split("/")[2]
     with _workday_turn:
         if _workday_blocked.is_set():
@@ -57,14 +60,17 @@ def _ask_workday(url: str, body: dict | None = None) -> dict:
             raise FetchError(f"{host} not read: it turned the bots away earlier in this run", 429)
         time.sleep(WORKDAY_PAUSE)
         try:
-            return fetch_json(url, body)
+            answer = fetch_json(url, body)
         except FetchError as error:
             if "blocking bots" in str(error):
                 _workday_refused.add(host)
-                if len(_workday_refused) >= BROAD_REFUSAL:
+                _workday_streak += 1
+                if _workday_streak >= BROAD_REFUSAL:
                     _workday_blocked.set()
                 time.sleep(WORKDAY_COOL)
             raise
+        _workday_streak = 0
+        return answer
 
 
 @dataclass(frozen=True)

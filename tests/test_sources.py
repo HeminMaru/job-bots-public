@@ -505,8 +505,8 @@ def test_setting_kind_and_degree():
     assert degree("Bachelor's degree in CS or equivalent experience") == 0
 
 def test_one_workday_site_turning_bots_away_leaves_the_others_open(monkeypatch):
-    """A company may guard its own Workday site more than others do: only when several sites refuse is Workday
-    itself refusing, and the run asks it nothing more."""
+    """A company may guard its own Workday site more than others do: only when 10 sites refuse back to back, with no
+    normal answer between, is Workday itself refusing, and the run asks it nothing more."""
     def answer(url, body):
         if url.split("/")[2].startswith("guarded"):
             raise FetchError(f"{url.split('/')[2]} is blocking bots, try later", 403)
@@ -516,14 +516,20 @@ def test_one_workday_site_turning_bots_away_leaves_the_others_open(monkeypatch):
     monkeypatch.setattr(boards, "WORKDAY_COOL", 0)
     monkeypatch.setattr(boards, "fetch_json", answer)
     read = lambda host: boards.read_board(Board("workday", "Ext", f"{host}.wd5.myworkdayjobs.com"), [], [], [])  # noqa: E731
-    with pytest.raises(FetchError):
-        read("guarded1")
-    assert len(read("open")) == 1 and not boards.workday_blocked()
-    with pytest.raises(FetchError, match="earlier in this run"):
-        read("guarded1")  # not asked again
-    for host in ("guarded2", "guarded3"):
+
+    def refused(host):
         with pytest.raises(FetchError):
             read(host)
+
+    for n in range(9):
+        refused(f"guarded{n}")
+    assert len(read("open")) == 1 and not boards.workday_blocked()  # a normal answer: the count starts again
+    with pytest.raises(FetchError, match="earlier in this run"):
+        read("guarded1")  # not asked again
+    for n in range(9, 18):
+        refused(f"guarded{n}")
+    assert not boards.workday_blocked()
+    refused("guarded18")  # the 10th back to back
     assert boards.workday_blocked()
     with pytest.raises(FetchError, match="Workday is blocking bots"):
         read("open")
