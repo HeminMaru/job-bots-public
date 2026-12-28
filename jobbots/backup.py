@@ -69,10 +69,28 @@ def sync(main: str, copy: str) -> dict[str, int]:
     return counts
 
 
+RECENT = 6 * 86_400  # a copy brought up to date this recently (by the offline rounds, say) needs no weekly run
+
+
+def synced_at(copy: str) -> float:
+    """When the copy was last brought up to date (0: never), read from the copy alone: nothing from the first."""
+    try:
+        with psycopg.connect(copy) as there:
+            row = there.execute("SELECT (value->>'at')::float8 FROM notes WHERE name = %s", (_NOTE,)).fetchone()
+        return float(row[0] or 0) if row else 0.0
+    except psycopg.Error:
+        return 0.0
+
+
 def main() -> int:
     main_url, copy_url = os.environ.get("DATABASE_URL", ""), os.environ.get("BACKUP_URL", "")
     if not main_url or not copy_url:
         raise SystemExit("set DATABASE_URL (the first database) and BACKUP_URL (the copy)")
+    if os.environ.get("BACKUP_IF_STALE") == "1":  # the weekly run: the offline rounds bring the copy up to date each time
+        age = time.time() - synced_at(copy_url)
+        if age < RECENT:
+            print(f"the copy was brought up to date {age / 3600:.0f} h ago: nothing read from the first database", flush=True)
+            return 0
     sync(main_url, copy_url)
     return 0
 

@@ -39,3 +39,31 @@ def test_the_copy_gets_everything_then_only_what_changed(url, local):  # noqa: F
     assert got == {"https://a.co/1": "Security Analyst at Acme", "https://a.co/2": "Security Analyst II at Acme",
                    "https://a.co/4": "Security Analyst at Umbrella"}
     assert rows(local, "SELECT origin FROM reads ORDER BY origin") == [("x",), ("y",)]
+
+
+def test_the_weekly_run_reads_nothing_when_the_copy_is_recent(url, local, monkeypatch):  # noqa: F811
+    """The offline rounds bring the copy up to date each time: the timed weekly run then reads nothing from the
+    first database; one started by hand, or with the copy older than 6 days, still does."""
+    Store(url, date.today(), SECURITY).close()
+    ran = []
+    monkeypatch.setattr(backup, "sync", lambda main, copy: ran.append(1))
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("BACKUP_URL", local)
+    monkeypatch.setenv("BACKUP_IF_STALE", "1")
+    assert backup.synced_at(local) == 0.0  # never: the notes table isn't even there yet
+    backup.main()
+    assert ran == [1]
+    Store(local, date.today()).close()
+    with psycopg.connect(local, autocommit=True) as db:
+        db.execute("INSERT INTO notes VALUES ('backup', jsonb_build_object('at', %s::float8)) ON CONFLICT (name) DO UPDATE "
+                   "SET value = EXCLUDED.value", (time.time() - 3600,))
+    backup.main()
+    assert ran == [1]  # an hour old: skipped
+    monkeypatch.setenv("BACKUP_IF_STALE", "")
+    backup.main()
+    assert ran == [1, 1]  # started by hand: always
+    with psycopg.connect(local, autocommit=True) as db:
+        db.execute("UPDATE notes SET value = jsonb_build_object('at', %s::float8) WHERE name = 'backup'", (time.time() - 7 * 86_400,))
+    monkeypatch.setenv("BACKUP_IF_STALE", "1")
+    backup.main()
+    assert ran == [1, 1, 1]  # a week old: brought up to date

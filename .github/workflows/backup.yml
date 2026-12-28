@@ -1,6 +1,8 @@
 # Once a week, the bots' second database (a Neon project of its own, which nothing reads) is brought up to date with
 # the first one: only what changed since last week is sent (jobbots/backup.py), so that it costs the first database's
-# monthly allowance little. The first run sends everything (about 260 MB).
+# monthly allowance little. The first run sends everything (about 260 MB). The offline rounds bring the copy up to date
+# each time (offline.yml), so this weekly run reads nothing from the first database when one did in the last 6 days;
+# started by hand, it always runs.
 name: backup
 on:
   workflow_dispatch:
@@ -24,3 +26,4 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           BACKUP_URL: ${{ secrets.BACKUP_URL }}
+          BACKUP_IF_STALE: ${{ github.event_name == 'schedule' && '1' || '' }}
