@@ -4,6 +4,7 @@
 # Each round runs on one GitHub machine, with a Postgres database of its own beside the bots: the first round copies
 # Neon's database into it (once); each round after starts from the copy the last one left in GitHub's cache (which
 # only this repository's workflows can read). The Google bot is left out: it pays for each search.
+# Every run also brings the backup up to date from that copy (jobbots/backup.py).
 # Once the month has turned, the next run merges all the bots found into Neon instead, turns "bots" on again and
 # this workflow off.
 name: offline
@@ -72,6 +73,15 @@ jobs:
         with:
           path: dump/jobs.dump
           key: offline-db-${{ github.run_id }}
+      # The backup (a Neon project of its own, with its own allowance) is kept up to date from this machine's copy,
+      # so it holds what the bots find while Neon's main database is closed. Only what changed is sent.
+      - name: the backup brought up to date
+        if: always() && steps.load.outcome == 'success' && (steps.go.outputs.did == 'round' || steps.go.outputs.did == 'waiting')
+        continue-on-error: true
+        run: python -m jobbots.backup
+        env:
+          DATABASE_URL: ${{ env.LOCAL_URL }}
+          BACKUP_URL: ${{ secrets.BACKUP_URL }}
       - name: back to Neon
         if: steps.go.outputs.did == 'merged'
         run: gh workflow enable bots && gh workflow disable offline
