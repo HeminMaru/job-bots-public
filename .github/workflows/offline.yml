@@ -1,0 +1,79 @@
+# The bots' rounds away from Neon, for the rest of a month whose allowance is used up (jobbots/offline.py). Turn the
+# "bots" workflow off and this one on: gh workflow disable bots && gh workflow enable offline
+#
+# Each round runs on one GitHub machine, with a Postgres database of its own beside the bots: the first round copies
+# Neon's database into it (once); each round after starts from the copy the last one left in GitHub's cache (which
+# only this repository's workflows can read). The Google bot is left out: it pays for each search.
+# Once the month has turned, the next run merges all the bots found into Neon instead, turns "bots" on again and
+# this workflow off.
+name: offline
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "47 * * * *"  # (UTC) a run while a round is going waits for it; the next round starts an hour or more after the last
+permissions:
+  contents: read
+  actions: write  # to turn the workflows on and off after the merge
+# The same group as "bots": never both at once.
+concurrency:
+  group: rounds
+  cancel-in-progress: false
+jobs:
+  round:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      LOCAL_URL: postgresql://bots:local@localhost:5432/jobs
+      PG_TOOL: docker exec db  # the database's own programs, which match Neon's version
+      DUMP: /dump/jobs.dump  # the copy, as the database's container sees it
+      DUMP_HERE: dump/jobs.dump  # the same file, here
+    steps:
+      - uses: actions/checkout@v4
+      - name: settings from the private repository
+        uses: actions/checkout@v4
+        with:
+          repository: HeminMaru/job-bots
+          ssh-key: ${{ secrets.SETTINGS_KEY }}
+          path: private
+          sparse-checkout: |
+            bots.toml
+            companies.txt
+          sparse-checkout-cone-mode: false
+      - run: cp private/bots.toml private/companies.txt . && rm -rf private
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements.txt
+      - name: a database on this machine
+        run: |
+          mkdir -m 777 dump
+          docker run -d --name db --network host -v "$PWD/dump:/dump" -e POSTGRES_USER=bots -e POSTGRES_PASSWORD=local \
+            -e POSTGRES_DB=jobs postgres:18 -c max_connections=300 -c shared_buffers=1GB
+          until docker exec db pg_isready -h localhost -U bots -d jobs; do sleep 1; done
+      - name: the latest copy
+        uses: actions/cache/restore@v4
+        with:
+          path: dump/jobs.dump
+          key: offline-db-${{ github.run_id }}
+          restore-keys: offline-db-
+      - id: load
+        run: python -m jobbots.offline load
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - id: go
+        run: python -m jobbots.offline go
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TZ: America/New_York
+      - name: keep the copy for the next round
+        if: always() && steps.load.outcome == 'success' && steps.go.outputs.did != 'merged' && steps.go.outputs.did != 'waiting'
+        run: python -m jobbots.offline save
+      - uses: actions/cache/save@v4
+        if: always() && steps.load.outcome == 'success' && steps.go.outputs.did != 'merged' && steps.go.outputs.did != 'waiting'
+        with:
+          path: dump/jobs.dump
+          key: offline-db-${{ github.run_id }}
+      - name: back to Neon
+        if: steps.go.outputs.did == 'merged'
+        run: gh workflow enable bots && gh workflow disable offline
+        env:
+          GH_TOKEN: ${{ github.token }}
