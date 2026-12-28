@@ -439,7 +439,8 @@ def test_google_jobs_prefers_the_employers_site_to_job_sites(monkeypatch):
 
 
 def test_google_jobs_skips_postings_only_job_sites_offer(monkeypatch):
-    only_sites = ["https://www.learn4good.com/jobs/x/1", "https://www.lensa.com/job-v1/1"]
+    only_sites = ["https://www.learn4good.com/jobs/x/1", "https://www.lensa.com/job-v1/1", "https://us.trabajo.org/job-1",
+                  "https://www.efinancialcareers.com/jobs-1", "https://jobs.isaca.org/job/1", "https://ad.doubleclick.net/x"]
     reply = {"jobs_results": [
         {"title": "Chef", "company_name": "Acme", "apply_options": [{"link": u} for u in only_sites]},
         {"title": "Cook", "company_name": "Acme", "apply_options": [{"link": "https://www.indeed.com/viewjob?jk=2"},
@@ -448,6 +449,15 @@ def test_google_jobs_skips_postings_only_job_sites_offer(monkeypatch):
     jobs, found = search.google_jobs("k", "chef")
     assert [j.apply_url for j in jobs] == ["https://jobs.lever.co/acme/2"]
     assert found == {Board("lever", "acme"): "Acme"}
+
+
+@pytest.mark.parametrize(("url", "site"), [
+    ("https://www.talent.com/view?id=1", True), ("https://uk.indeed.co.uk/job/1", True),
+    ("https://jobseeker.ohiomeansjobs.monster.com/1", True), ("https://talent.lowes.com/us/en/job/1", False),
+    ("https://careers.acme.com/job/1", False),
+])
+def test_job_sites_are_the_sites_themselves(url, site):
+    assert search._job_site(url) is site
 
 
 @pytest.mark.parametrize(("text", "day"), [

@@ -38,7 +38,8 @@ def _is_linkedin(url: str) -> bool:
 _JOB_SITES = re.compile(
     r"(^|\.)(indeed|ziprecruiter|glassdoor|monster|simplyhired|talent|jooble|careerbuilder|dice|builtin|lensa|jobright|adzuna|"
     r"snagajob|salary|bebee|theladders|ladders|jobgether|learn4good|recruit\.net|wellfound|getwork|jobleads|tealhq|"
-    r"clearancejobs|whatjobs|joblist|teal|himalayas|jobicy|remoterocketship|ycombinator|careerjet|neuvoo)\.[a-z.]+$", re.I)
+    r"clearancejobs|whatjobs|joblist|teal|himalayas|jobicy|remoterocketship|ycombinator|careerjet|neuvoo|trabajo|"
+    r"efinancialcareers|workintexas|isaca|doubleclick)\.[a-z]{2,6}(\.[a-z]{2})?$", re.I)  # the site itself: talent.lowes.com is Lowe's own
 
 
 def _job_site(url: str) -> bool:
