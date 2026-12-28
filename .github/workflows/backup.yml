@@ -1,0 +1,26 @@
+# Once a week, the bots' second database (a Neon project of its own, which nothing reads) is brought up to date with
+# the first one: only what changed since last week is sent (jobbots/backup.py), so that it costs the first database's
+# monthly allowance little. The first run sends everything (about 260 MB).
+name: backup
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 9 * * 0"  # Sundays (UTC)
+permissions:
+  contents: read
+concurrency:
+  group: backup
+  cancel-in-progress: false
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements.txt
+      - run: python -m jobbots.backup
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BACKUP_URL: ${{ secrets.BACKUP_URL }}
