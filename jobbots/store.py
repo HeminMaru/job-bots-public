@@ -833,6 +833,12 @@ class Store:
         """Keep the employer's own page for the job ('' if there is none), so that it is looked for only once."""
         self.db.execute(f"UPDATE jobs SET employer_url = %s WHERE {_AT}", (_clean(link), job.job_url))
 
+    def not_direct(self, job: Job) -> None:
+        """The job's link ends on another job site's page, not the employer's own application: it goes, for good."""
+        with self._at_once():
+            self.db.execute("INSERT INTO too_old VALUES (%s, %s) ON CONFLICT DO NOTHING", (job.job_url, self.today.isoformat()))
+            self.db.execute(f"DELETE FROM jobs WHERE {_AT}", (job.job_url,))
+
     def unreadable(self, job: Job) -> None:
         """Note that a posting's site does not let bots read it, so that it is not asked again."""
         self.db.execute(f"UPDATE jobs SET description = '' WHERE {_AT}", (job.job_url,))

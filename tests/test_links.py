@@ -132,3 +132,16 @@ def test_known_boards_come_before_guesses():
     link = on_own_board("Banner Health", "Cybersecurity Technical Analyst II", read=read,
                         known=[("workday", "Careers", "bannerhealth.wd108.myworkdayjobs.com"), ("oracle", "x", "y")])
     assert link == "https://x/apply" and asked == [("workday", "Careers")]
+
+
+def test_a_link_that_ends_on_another_job_site_takes_the_job_away_for_good(url, clock):
+    store = Store(url, date.fromisoformat(clock.ago(0)), Scope(titles=["auditor"], skip_days=21))
+    exchange = Job("IT Auditor", "Acme", "", f"https://nlx.jobsyn.org/{GUID}1",
+                   f"https://usnlx.com/x/it-auditor/{GUID}/job/", "nlx", clock.ago(1))
+    store.save("bot nlx", Found([exchange]))
+    [job] = store.to_follow(["nlx"], 10)
+    store.not_direct(job)
+    assert store.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 0
+    clock.later(days=1)
+    store.save("bot nlx", Found([exchange]))  # the list shows it again: it stays away
+    assert store.db.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 0

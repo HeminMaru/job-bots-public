@@ -74,6 +74,14 @@ def test_the_labor_exchange_keeps_what_it_read_before_an_error(answers):
     assert found.jobs[0].apply_url == "https://nlx.jobsyn.org/g11"
 
 
+def test_the_labor_exchange_keeps_only_the_employers_own_links(answers):
+    rows = [exchange_job(1, 0, other='{"application_link": "https://jobseeker.ohiomeansjobs.monster.com/1"}'),
+            exchange_job(2, 0, other='{"application_link": "https://workintexas.com/vosnet/1"}'),
+            exchange_job(3, 0, other='{"application_link": "https://careers.acme.example/1"}')]
+    answers(lambda url: {"jobs": rows, "pagination": {"has_more_pages": False}})
+    assert [j.apply_url for j in read_portal("nlx", "x", ask()).jobs] == ["https://careers.acme.example/1"]
+
+
 def test_exchange_searches_cover_every_title_and_stay_short():
     profile = Scope(titles=["cyber", "it audit", "security analyst", "security engineer", "third party risk", "cyber risk"], exclude=["senior", "sr"])
     searches = exchange_searches(profile)
@@ -100,33 +108,12 @@ def test_which_exchange_jobs_are_still_listed(answers):
     assert portals.nlx_open(links) == {links[0]}
 
 
-def test_himalayas(answers):
-    row = {"title": "Security Analyst", "companyName": "Acme", "applicationLink": "https://h.app/1?utm", "guid": "https://h.app/1",
-           "pubDate": time.time(), "description": "<p>Hi</p>", "currency": "USD", "minSalary": 90000, "maxSalary": 120000,
-           "salaryPeriod": "annual"}
-    rows = [{**row, "locationRestrictions": ["Canada", "United States"]},
-            {**row, "guid": "2", "locationRestrictions": ["Germany"]}, {**row, "guid": "3", "title": "Chef"}]
-    answers(lambda url: {"jobs": rows, "totalCount": 3})
-    found, _, chef = read_portal("himalayas", "x", ask()).jobs
-    assert chef.title == "Chef"
-    assert (found.job_url, found.location, found.direct) == ("https://h.app/1", "Remote, United States", False)
-    assert "$90000 - $120000 per year" in found.text
-
-
 def test_jazzhr_gives_every_fitting_link(answers):
     links = ["https://acme.applytojob.com/apply/AbC/Security-Analyst", "https://acme.applytojob.com/apply/AbD/Head-Chef",
              "https://b.applytojob.com/apply/AbE/Senior-Security-Analyst"]
     answers(lambda url: "".join(f"<url><loc>{x}</loc></url>" for x in links) if url.endswith("/0") else "")
     found = read_portal("jazzhr", "", ask())
     assert found.full and [(j.title, j.company, j.posted) for j in found.jobs] == [("Security Analyst", "acme", "")]
-
-
-def test_isaca(answers):
-    item = (f"<item><title>IT Auditor &amp;amp; Analyst | Acme, Inc.</title><link>https://jobs.isaca.org/1</link>"
-            f"<pubDate>{datetime.now(UTC):%a, %d %b %Y %H:%M:%S} GMT</pubDate><description>Austin, Texas,  &lt;p&gt;Audit&lt;/p&gt;</description></item>")
-    answers(lambda url: f"<rss>{item}</rss>")
-    (found,) = read_portal("isaca", "", ask()).jobs
-    assert (found.title, found.company, found.location) == ("IT Auditor &amp; Analyst", "Acme, Inc.", "Austin, Texas")
 
 
 def test_smartrecruiters_asks_for_every_word(answers):
@@ -221,10 +208,9 @@ def test_open_data_finds_bamboohr_boards_by_their_links_and_others_by_company(an
 
 def test_a_portal_that_changed_its_answers_stops_nothing(answers):
     answers(lambda url: {"surprise": 1})
-    found = read_portal("jobicy", "x", ask())
-    assert (found.jobs, found.complete) == ([], True)
-    found = read_portal("himalayas", "x", ask())
-    assert (found.jobs, found.complete) == ([], False) and "unexpected answer" in found.note
+    for name in ("smartrecruiters", "amazon"):
+        found = read_portal(name, "x", ask())
+        assert found.jobs == [] and (found.complete or "unexpected answer" in found.note)
 
 
 def test_a_site_that_keeps_failing_is_left_alone(answers):

@@ -21,6 +21,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import unquote, urlencode, urlsplit
 
 from .boards import Board, detail_address, find_boards, smartrecruiters_jobs
+from .search import _job_site
 from .core import (
     USER_AGENT,
     FetchError,
@@ -186,7 +187,9 @@ def nlx(search: str, ask: Ask) -> Found:
         except FetchError as error:
             return Found(list(jobs.values()), complete=False, note=str(error))  # keep what was read so far
         for j in data["jobs"]:
-            jobs[j["guid"]] = _exchange_job(j)
+            job = _exchange_job(j)
+            if not _job_site(job.apply_url):  # only the employer's own application: not another job site's page
+                jobs[j["guid"]] = job
         if not data["pagination"]["has_more_pages"] or _stamp(data["jobs"][-1]["date_new"]) < ask.since:
             return Found(list(jobs.values()))
         page += 1
@@ -206,40 +209,6 @@ def nlx_open(links: list[str]) -> set[str]:
 
 
 # Portals that can be searched for words.
-
-
-def himalayas(search: str, ask: Ask) -> Found:
-    """Remote jobs from Himalayas' public search, for entry and mid levels."""
-    jobs: dict[str, Job] = {}
-    for level in ("Entry-level", "Mid-level"):
-        for page in range(1, 11):
-            query = urlencode({"q": search, "country": "US", "seniority": level, "sort": "recent", "page": page})
-            data = fetch_json(f"https://himalayas.app/jobs/api/search?{query}")
-            rows = data["jobs"]
-            for j in rows:
-                if int(j.get("expiryDate") or time.time() + 1) < time.time():
-                    continue
-                countries = j.get("locationRestrictions") or []
-                where = "Remote, " + ("United States" if "United States" in countries else ", ".join(countries) or "Worldwide")
-                pay = _salary(j.get("minSalary"), j.get("maxSalary"), j.get("salaryPeriod")) if j.get("currency") == "USD" else ""
-                jobs[j["guid"]] = Job(j["title"], j["companyName"], where, j["applicationLink"], j["guid"],
-                                      "himalayas", _moment(j["pubDate"]), text=(j.get("description") or "") + pay)
-            time.sleep(1)
-            # The order is only roughly by date, so stop once most of a page is too old.
-            if page * 20 >= data["totalCount"] or sum(int(j["pubDate"]) < ask.since for j in rows) * 2 > len(rows):
-                break
-    return Found(list(jobs.values()))
-
-
-def jobicy(search: str, ask: Ask) -> Found:
-    """Remote jobs from Jobicy's public feed."""
-    jobs = []
-    for j in fetch_json("https://jobicy.com/api/jobs?" + urlencode({"count": 100, "geo": "usa", "tag": search})).get("jobs") or []:
-        pay = _salary(j.get("salaryMin"), j.get("salaryMax"), j.get("salaryPeriod")) if j.get("salaryCurrency") == "USD" else ""
-        jobs.append(Job(j["jobTitle"], j["companyName"], f"Remote, {j['jobGeo']}", j["url"], j["url"],
-                        "jobicy", str(j["pubDate"]), text=(j.get("jobDescription") or "") + pay))
-    time.sleep(1)
-    return Found(jobs)
 
 
 def smartrecruiters(search: str, ask: Ask) -> Found:
@@ -284,27 +253,6 @@ def amazon(search: str, ask: Ask) -> Found:
 
 
 # Lists that are read whole.
-
-
-def isaca(_: str, ask: Ask) -> Found:
-    """The job board of ISACA, the association of IT auditors and security managers."""
-    jobs: list[Job] = []
-    for page in range(1, 6):
-        feed = fetch("https://jobs.isaca.org/jobs/?" + urlencode({"display": "rss", "resultsPerPage": 200, "page": page}))
-        days = []
-        for item in re.findall(r"<item>.*?</item>", feed, re.S):
-            title, link, posted, text = (
-                html.unescape((re.search(rf"<{name}>(.*?)</{name}>", item, re.S) or ["", ""])[1]).strip()
-                for name in ("title", "link", "pubDate", "description")
-            )
-            title, _, company = title.rpartition(" | ")
-            place = re.match(r"([^<\n]{2,60}?),\s{2}", text)  # the text starts with the place
-            days.append(parsedate_to_datetime(posted))
-            jobs.append(Job(title, company, place[1] if place else "", link, link, "isaca", days[-1].isoformat(), text=text))
-        if len(days) < 200 or days[-1].timestamp() < ask.since:
-            break
-        time.sleep(1)
-    return Found(jobs)
 
 
 def jazzhr(_: str, ask: Ask) -> Found:
@@ -486,11 +434,8 @@ PORTALS = {
     "nlx": Portal(nlx, exchange_searches, hours=1, full_days=NEVER),
     "smartrecruiters": Portal(smartrecruiters, portal_searches),
     "workable": Portal(workable, portal_searches, full_days=NEVER),
-    "isaca": Portal(isaca, lambda p: [""]),
     "amazon": Portal(amazon, portal_searches),
     "jazzhr": Portal(jazzhr, lambda p: [""], hours=10),
-    "himalayas": Portal(himalayas, portal_searches),
-    "jobicy": Portal(jobicy, portal_searches),
 }
 LISTS = ("opendata", "boardlists", "newgrad")  # these come first, since they say which boards to read
 

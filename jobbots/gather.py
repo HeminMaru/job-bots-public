@@ -416,7 +416,9 @@ class Run:
             self.crew.add("guesses" if job.source in _HIDDEN else "links", partial(self._followed, job), find, job)
 
     def _followed(self, job: Job, link: str | None) -> None:
-        if link is not None:  # None: a site didn't answer, so the next run tries again
+        if link and search._job_site(link):  # it ends on another job site's page, not the employer's application
+            self.store.not_direct(job)
+        elif link is not None:  # None: a site didn't answer, so the next run tries again
             self.store.followed(job, link)
         self.tally["follows"]["no answer" if link is None else "found" if link else "none"] += 1
 

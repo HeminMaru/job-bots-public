@@ -33,11 +33,8 @@ PLACES = {
     "bamboohr": "BambooHR",
     "jazzhr": "JazzHR",
     "nlx": "National Labor Exchange",
-    "isaca": "ISACA",
     "amazon": "Amazon",
     "newgrad": "New-grad lists",
-    "himalayas": "Himalayas",
-    "jobicy": "Jobicy",
     "google": "Google and LinkedIn",
     "companies": "Company sites",
 }
@@ -76,7 +73,7 @@ class Part:
 WHOLE = Part()
 SPLITTABLE = (*BOARD_BOTS, UPKEEP, *PORTALS)  # bots whose work can be shared by parts: boards, postings, searches
 
-AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1, "himalayas": 1, "jobicy": 1,
+AT_ONCE = {"links": 2, "guesses": 1, "lever": 4, "ashby": 4, "oracle": 4, "workday": 1, "nlx": 1, "workable": 1,
            "bamboohr": 3, "companies": 6}
 # Workable turns away quick readers. Every Paylocity board is on one site.
 PAUSE = {"greenhouse": 0.25, "oracle": 0.25, "links": 0.5, "guesses": 1.5, "workable": 1, "paylocity": 0.5}

@@ -31,7 +31,7 @@ def test_the_bot_that_would_end_the_round_last_is_split():
     parts = sum(j["bot"] == "workday" for j in jobs)
     assert 1 < parts <= plan.MOST_PARTS["workday"]
     assert end < minutes["workday"] / 5
-    assert all(j["part"] == "" for j in jobs if j["bot"] in ("google", "jobicy", "companies"))
+    assert all(j["part"] == "" for j in jobs if j["bot"] in ("google", "jazzhr", "companies"))
     quick, _ = plan.matrix({**minutes, "workday": 1.0})
     assert [j["part"] for j in quick if j["bot"] == "workday"] == [""]
 
@@ -51,13 +51,13 @@ def test_every_job_may_take_longer_than_planned_but_not_hours_longer():
 def test_the_run_log_teaches_the_plan():
     """A part's minutes count for the whole bot, times the parts; a run that read only half of what was due counts
     as twice as long, since that is what all of it would have needed."""
-    runs = [{"bots": "jobicy", "part": "", "seconds": 200 * 60, "due": None, "read": None},
+    runs = [{"bots": "jazzhr", "part": "", "seconds": 200 * 60, "due": None, "read": None},
             {"bots": "workday", "part": "1/10", "seconds": 30 * 60, "due": 400, "read": 200},
             {"bots": "lever", "part": "", "seconds": 10 * 60, "due": 50, "read": 0}]
     minutes = plan.expected(runs)
-    assert (minutes["jobicy"], minutes["workday"], minutes["lever"]) == (200, 600, 10)
+    assert (minutes["jazzhr"], minutes["workday"], minutes["lever"]) == (200, 600, 10)
     jobs, _ = plan.matrix(minutes)
-    assert [j["bot"] for j in jobs].index("jobicy") < [j["bot"] for j in jobs].index("greenhouse")
+    assert [j["bot"] for j in jobs].index("jazzhr") < [j["bot"] for j in jobs].index("greenhouse")
 
 
 def test_a_portal_read_lately_waits_for_its_hours():

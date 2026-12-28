@@ -49,7 +49,7 @@ MOST_PARTS = {"workday": 32, "oracle": 4, "bamboohr": 4, UPKEEP: 3, "greenhouse"
 # Minutes of work, before the run log knows better: what each bot would take alone to read all its boards.
 GUESS = {"workday": 900.0, "greenhouse": 120.0, "ashby": 90.0, "paylocity": 90.0, "lever": 60.0, UPKEEP: 60.0,
          "nlx": 60.0, "companies": 45.0, "opendata": 40.0, "newgrad": 40.0, "smartrecruiters": 40.0, "bamboohr": 40.0,
-         "workable": 30.0, "oracle": 30.0, "jobicy": 15.0, "jazzhr": 15.0}
+         "workable": 30.0, "oracle": 30.0, "jazzhr": 15.0}
 _OTHERWISE = 5.0
 _BEHIND = 4.0  # a run that ran out of time counts as needing at most this many times as long
 
