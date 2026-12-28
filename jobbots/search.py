@@ -58,10 +58,13 @@ def google_jobs(key: str, query: str) -> tuple[list[Job], dict[Board, str]]:
         links = [o["link"] for o in j.get("apply_options", []) if o.get("link")]
         for link in links:
             boards |= dict.fromkeys(find_boards(link), j.get("company_name", ""))
+        # Only the employer's own application: a job site that lists other employers' jobs (learn4good, lensa...)
+        # sends the person to its own pages (a sign-up, its home page), never to the application.
+        links = [u for u in links if not _job_site(u)]
         if not links or not j.get("title"):
             continue
-        # Prefer a hiring system's own link, then the employer's site, then job sites, and LinkedIn last.
-        best = min(links, key=lambda u: (not find_boards(u), _is_linkedin(u), _job_site(u)))
+        # Prefer a hiring system's own link, then the employer's site, and LinkedIn last.
+        best = min(links, key=lambda u: (not find_boards(u), _is_linkedin(u)))
         jobs.append(
             Job(j["title"], j.get("company_name", ""), j.get("location", ""), best, best,
                 "linkedin (via google)" if _is_linkedin(best) else "google jobs",

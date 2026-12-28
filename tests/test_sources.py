@@ -438,6 +438,18 @@ def test_google_jobs_prefers_the_employers_site_to_job_sites(monkeypatch):
     assert search.google_jobs("k", "chef")[0][0].apply_url == "https://careers.acme.com/job/1"
 
 
+def test_google_jobs_skips_postings_only_job_sites_offer(monkeypatch):
+    only_sites = ["https://www.learn4good.com/jobs/x/1", "https://www.lensa.com/job-v1/1"]
+    reply = {"jobs_results": [
+        {"title": "Chef", "company_name": "Acme", "apply_options": [{"link": u} for u in only_sites]},
+        {"title": "Cook", "company_name": "Acme", "apply_options": [{"link": "https://www.indeed.com/viewjob?jk=2"},
+                                                                    {"link": "https://jobs.lever.co/acme/2"}]}]}
+    monkeypatch.setattr(search, "_serpapi", lambda key, **params: reply)
+    jobs, found = search.google_jobs("k", "chef")
+    assert [j.apply_url for j in jobs] == ["https://jobs.lever.co/acme/2"]
+    assert found == {Board("lever", "acme"): "Acme"}
+
+
 @pytest.mark.parametrize(("text", "day"), [
     ("2026-12-01", "2026-12-01"), ("Today", "2026-12-19"), ("Yesterday", "2026-12-18"),
     ("3 Days Ago", "2026-12-16"), ("30+ Days Ago", "2026-11-19 or earlier"),
