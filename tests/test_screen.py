@@ -163,6 +163,12 @@ def test_experience_tells_none_needed_from_not_stated():
     ("Minimum Qualifications\nUS Citizenship / No Dual", True),
     ("Summary THIS IS A NATIONAL GUARD TITLE 5 EXCEPTED SERVICE POSITION. This position is for a specialist.", True),
     ("Preferred Qualifications:\nSecret Clearance", False),
+    # export control (ITAR, EAR) limits on who can be hired mean U.S. persons only; work about it doesn't
+    ("Requirements:\n- This position is subject to U.S. export control laws (ITAR/EAR).", True),
+    ("Requirements:\n- Must meet export control requirements.", True),
+    ("Requirements:\n- Applicants must be U.S. persons due to ITAR regulations.", True),
+    ("Requirements:\n- Experience with ITAR and EAR compliance programs.", False),
+    ("Responsibilities:\n- Advise on export control classification and ITAR licensing.", False),
 ])
 def test_clearance(text, skipped):
     assert bool(needs_clearance(text)) == skipped
