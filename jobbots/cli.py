@@ -18,7 +18,8 @@ import psycopg
 from .bots import BOARD_BOTS, EVERY, SPLITTABLE, UPKEEP, WHOLE, Part, place_of
 from .gather import Run
 from . import plan
-from .reading import VERSION, read
+from .reading import read
+from .rules_version import VERSION
 from .scope import Scope, load_scope
 from .store import GONE_DAYS, Store, received, received_by
 

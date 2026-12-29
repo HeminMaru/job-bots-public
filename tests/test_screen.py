@@ -211,3 +211,16 @@ def test_in_us(place, answer):
 
 def test_plain_unescapes_greenhouse_markup():
     assert plain("&lt;p&gt;3+ years&lt;/p&gt;&lt;p&gt;R&amp;amp;D&lt;/p&gt;").split("\n") == ["", "3+ years", "", "R&D", ""]
+
+
+def test_a_rule_marked_from_now_on_reads_no_posting_again(tmp_path, monkeypatch):
+    """A rule line ending in "# from now on" applies to postings read after it: the rules' version stays the same."""
+    from jobbots import rules_version as rv
+    for name in rv.FILES:
+        (tmp_path / name).write_bytes(b"x = 1\n")
+    monkeypatch.setattr(rv, "__file__", str(tmp_path / "rules_version.py"))
+    before = rv.rules_version()
+    (tmp_path / "screen.py").write_bytes(b"x = 1\ny = 2  # from now on\n")
+    assert rv.rules_version() == before
+    (tmp_path / "screen.py").write_bytes(b"x = 1\ny = 2\n")
+    assert rv.rules_version() != before

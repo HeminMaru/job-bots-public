@@ -75,10 +75,10 @@ _CLEARANCE = re.compile(
     rf"\bcitizenship-based (?:legal )?restrictions|\bunable to hire\b[^.]{{0,40}}\bwithout (?:a )?{_US} citizenship|"
     # ITAR counts where it limits who can be hired, not where the work is about it.
     r"^\W*ITAR\b[^.:]{0,20}\brequirements?\s*(?::|$)|\b(?:eligible|able|authorized|permitted) to access\b[^.]{0,30}\bITAR\b|"
-    r"\b(?:role|position|job|applicants?|candidates?|employment)\b[^.]{0,80}\b(?:subject to|access to|requires?|due to|involves)\b[^.]{0,80}\bITAR\b|"
-    # Export control rules (ITAR, EAR) on who may be hired: in effect U.S. persons only
-    r"\b(?:role|position|job|applicants?|candidates?|employment|work)\b[^.]{0,80}\b(?:subject to|requires?|due to)\b[^.]{0,60}"
-    r"\bexport[- ]control(?:led)?\b|\bmust (?:meet|satisfy|comply with)\b[^.]{0,40}\bexport[- ]control\w*\b",
+    # Export control rules (ITAR, EAR) on who may be hired: in effect U.S. persons only  # from now on
+    r"\b(?:role|position|job|applicants?|candidates?|employment|work)\b[^.]{0,80}\b(?:subject to|requires?|due to)\b[^.]{0,60}"  # from now on
+    r"\bexport[- ]control(?:led)?\b|\bmust (?:meet|satisfy|comply with)\b[^.]{0,40}\bexport[- ]control\w*\b|"  # from now on
+    r"\b(?:role|position|job|applicants?|candidates?|employment)\b[^.]{0,80}\b(?:subject to|access to|requires?|due to|involves)\b[^.]{0,80}\bITAR\b",
     re.I)
 _FIRM = re.compile(r"\b(?:must|required|requires)\b", re.I)
 _SENTENCE_END = re.compile(r"[.;]\s")
