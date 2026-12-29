@@ -43,7 +43,7 @@ jobs:
       - id: plan
         run: python -m jobbots --plan >> "$GITHUB_OUTPUT"
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.BACKUP_URL }}  # for now: the backup project (Neon JobFinder-backup) while the main one is out of its month's allowance; back to secrets.DATABASE_URL to switch back
   bot:
     name: ${{ matrix.bot }}${{ matrix.part && format(' {0}', matrix.part) || '' }}
     needs: plan
@@ -77,6 +77,6 @@ jobs:
           python -u -m jobbots --bot ${{ matrix.bot }} ${{ matrix.part && format('--part {0}', matrix.part) || '' }}
           --within ${{ matrix.within }} --gap 10m --public-log
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.BACKUP_URL }}  # for now: the backup project (Neon JobFinder-backup) while the main one is out of its month's allowance; back to secrets.DATABASE_URL to switch back
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           TZ: America/New_York
